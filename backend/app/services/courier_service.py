@@ -187,8 +187,9 @@ def create_manifest(payload: Dict[str, Any], lines: Optional[List[Dict[str, Any]
         "updated_at": _utcnow(),
     }
 
-    manifest["lines"] = _renumber_lines([_new_line(_with_auto_thn(p)) for p in lines or []])
-    _recompute_all_lines(manifest)
+    if lines:
+        manifest["lines"] = _renumber_lines([_new_line(_with_auto_thn(p)) for p in lines])
+        _recompute_all_lines(manifest)
     json.dumps(manifest, allow_nan=False)  # NaN can be stored but never read back: refuse it here
     if not manifests_repo.insert_unique(manifest, "manifest_no"):
         raise ManifestExists(f"Manifest with manifest_no '{manifest_no}' already exists")
