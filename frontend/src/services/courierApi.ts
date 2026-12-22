@@ -293,10 +293,11 @@ export async function addLine(
 
 export async function updateLine(
   manifestId: string,
-  lineNo: number,
+  line: CourierLine,
   patch: Partial<CourierLine>,
 ): Promise<CourierLine> {
-  return courierApi(`/courier/manifests/${manifestId}/lines/${lineNo}`, {
+  // line_id says which line was meant: numbers shift when a line is deleted.
+  return courierApi(`/courier/manifests/${manifestId}/lines/${line.line_no}?line_id=${line.id}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
   });
@@ -304,9 +305,9 @@ export async function updateLine(
 
 export async function deleteLine(
   manifestId: string,
-  lineNo: number,
+  line: CourierLine,
 ): Promise<{ ok: boolean }> {
-  return courierApi(`/courier/manifests/${manifestId}/lines/${lineNo}`, {
+  return courierApi(`/courier/manifests/${manifestId}/lines/${line.line_no}?line_id=${line.id}`, {
     method: "DELETE",
   });
 }

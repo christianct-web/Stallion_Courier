@@ -46,7 +46,7 @@ LOCKED_STATUSES = {"approved", "submitted", "receipted"}
 # stale copy of the whole record must not wipe or forge them.
 SERVER_FIELDS = {
     "reviewed_by", "reviewed_at", "receipt_number", "revised_at", "revision_note",
-    "export_events", "last_export", "last_pack", "brokerage_invoices",
+    "export_events", "last_export", "last_pack", "brokerage_invoices", "extraction",
 }
 CONTENT_FIELDS = {"header", "worksheet", "items", "containers", "declaration_type", "client_id"}
 

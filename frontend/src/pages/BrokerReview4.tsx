@@ -12,8 +12,10 @@ import {
   STALLION_BASE_URL,
   openAuthenticatedDownload,
   type Client,
+  type ReadOutcome,
 } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
+import { ReadProblems } from "@/components/ReadProblems";
 import { HelpBox, HelpTip, HelpHeading } from "@/components/HelpBox";
 import { HsLookup } from "@/components/HsLookup";
 import { StatusPill } from "@/components/StatusPill";
@@ -65,6 +67,7 @@ interface ReviewDecl {
   containers?:     any[];
   export_events?:  any[];
   last_export?:    any;
+  extraction?:     ReadOutcome | null;
 }
 
 function normaliseDecl(raw: any): ReviewDecl {
@@ -86,6 +89,7 @@ function normaliseDecl(raw: any): ReviewDecl {
     containers:      raw.containers     ?? [],
     export_events:   raw.export_events  ?? [],
     last_export:     raw.last_export    ?? null,
+    extraction:      raw.extraction     ?? null,
   };
 }
 
@@ -669,6 +673,8 @@ function ReviewPanel({
   const itms = localItems;
 
   const isPending   = decl.status === "pending_review" || decl.status === "pending";
+  const isDraft     = decl.status === "draft";
+  const canEdit     = isPending || isDraft;
   const isApproved  = decl.status === "approved";
   const isSubmitted = decl.status === "submitted";
   const isReceipted = decl.status === "receipted";
@@ -769,7 +775,7 @@ function ReviewPanel({
       </div>
 
       {/* Tabs */}
-      <div style={{ display: "flex", borderBottom: `1px solid ${C.paperBorder}`, flexShrink: 0, background: C.paperAlt }}>
+      <div style={{ display: "flex", borderBottom: `1px solid ${C.paperBorder}`, flexShrink: 0, flexWrap: "wrap", background: C.paperAlt }}>
         {tabs.map(t => (
           <button key={t} onClick={() => setTab(t)} style={{
             padding: "9px 16px", background: "transparent", border: "none",
@@ -783,6 +789,10 @@ function ReviewPanel({
 
       {/* Tab content */}
       <div style={{ flex: 1, overflow: "auto", padding: "18px 22px" }}>
+
+        {decl.extraction && decl.extraction.status !== "complete" && (
+          <ReadProblems outcome={decl.extraction} />
+        )}
 
         {/* Receipt + export history always visible at top of FIELDS */}
         {tab === "FIELDS" && (
@@ -868,19 +878,19 @@ function ReviewPanel({
             </div>
 
             {[
-              ["DECLARATION REF",  "declarationRef",          true,  isPending],
+              ["DECLARATION REF",  "declarationRef",          true,  canEdit],
               ["REGIME",           "customsRegime",            true,  false],
               ["PORT",             "port",                    true,  false],
-              ["CONSIGNEE",        "consigneeName",           false, isPending],
-              ["CONSIGNEE CODE",   "consigneeCode",           true,  isPending],
+              ["CONSIGNEE",        "consigneeName",           false, canEdit],
+              ["CONSIGNEE CODE",   "consigneeCode",           true,  canEdit],
               ["CONSIGNOR",        "consignorName",           false, false],
               ["DECLARANT TIN",    "declarantTIN",            true,  false],
-              ["VESSEL",           "vesselName",              false, isPending],
+              ["VESSEL",           "vesselName",              false, canEdit],
               ["ROTATION NO",      "rotationNumber",          true,  false],
-              ["AWB / B/L",        "blAwbNumber",             true,  isPending],
+              ["AWB / B/L",        "blAwbNumber",             true,  canEdit],
               ["AWB DATE",         "blAwbDate",               true,  false],
               ["ETA DATE",         "etaDate",                 true,  false],
-              ["INVOICE NO",       "invoiceNumber",           true,  isPending],
+              ["INVOICE NO",       "invoiceNumber",           true,  canEdit],
               ["INVOICE DATE",     "invoiceDate",             true,  false],
               ["CURRENCY",         "currency",                true,  false],
               ["EXPORT COUNTRY",   "exportCountryCode",       true,  false],
@@ -891,7 +901,7 @@ function ReviewPanel({
                 value={decl.header?.[key as string]}
                 mono={mono as boolean}
                 highlight={!!hl && (!decl.header?.[key as string])}
-                editable={isPending}
+                editable={canEdit}
                 editValue={hdr(key as string)}
                 onEdit={v => setHdr(key as string, v)}
               />
@@ -1427,11 +1437,11 @@ function ReviewPanel({
             </>
           )}
 
-          {/* Correction → Re-review */}
-          {decl.status === "needs_correction" && (
+          {/* Draft or correction → review */}
+          {(isDraft || decl.status === "needs_correction") && (
             <button onClick={() => action("pending_review")} disabled={!!submitting}
               style={{ padding: "9px 18px", background: C.pending, border: "none", borderRadius: 3, color: "#fff", fontFamily: "'Fraunces', serif", fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
-              {submitting === "pending_review" ? "Saving…" : "Send for Re-review"}
+              {submitting === "pending_review" ? "Saving…" : isDraft ? "Send for review" : "Send for Re-review"}
             </button>
           )}
 

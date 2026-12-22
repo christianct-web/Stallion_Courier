@@ -319,7 +319,7 @@ function LineRow({ manifestId, line, onChanged, onDelete, isMobile }: {
   const save = async () => {
     setBusy(true);
     try {
-      await updateLine(manifestId, line.line_no, {
+      await updateLine(manifestId, line, {
         description: draft.description,
         thn: draft.thn,
         cost_usd: typeof draft.cost_usd === "string" ? parseFloat(draft.cost_usd as any) : draft.cost_usd,
@@ -400,7 +400,7 @@ function LineRow({ manifestId, line, onChanged, onDelete, isMobile }: {
           ) : (
             <ThnClassifyCell
               line={line}
-              onUpdate={async (patch) => { await updateLine(manifestId, line.line_no, patch); onChanged(); }}
+              onUpdate={async (patch) => { await updateLine(manifestId, line, patch); onChanged(); }}
               onReload={async () => { await recomputeManifest(manifestId); onChanged(); }}
             />
           )}
@@ -511,7 +511,7 @@ function LineRow({ manifestId, line, onChanged, onDelete, isMobile }: {
           <ThnClassifyCell
             line={line}
             onUpdate={async (patch) => {
-              await updateLine(manifestId, line.line_no, patch);
+              await updateLine(manifestId, line, patch);
               onChanged();
             }}
             onReload={async () => {
@@ -654,7 +654,7 @@ export default function CourierWorkbench() {
   const onDeleteLine = async (line: CourierLine) => {
     if (!manifestId) return;
     try {
-      await deleteLine(manifestId, line.line_no);
+      await deleteLine(manifestId, line);
       toast.success(`Line ${line.line_no} deleted`);
       setConfirmDelete(null);
       load();

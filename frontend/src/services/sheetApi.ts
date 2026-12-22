@@ -29,6 +29,12 @@ export interface FieldSource {
   at: string;
 }
 
+export interface TariffCheck {
+  status: "none" | "unknown" | "unconfirmed" | "mismatch" | "match";
+  tariff_pct: number | null;
+  source: string;
+}
+
 export interface SheetLine {
   id: string; line_no: number;
   cpc: string; hs_code: string; description: string;
@@ -44,6 +50,8 @@ export interface SheetLine {
   effects_group?: "household" | "personal";
   relieved?: boolean;
   field_sources?: Record<string, FieldSource>;
+  /** Server's comparison of duty_pct with the local tariff. */
+  tariff_check?: TariffCheck;
   // C84 concession
   concession_code?: string;
   engine_cc?: number;
@@ -101,6 +109,8 @@ export interface Sheet {
   total_packages: number; gross_weight: number;
   cif_factor?: number; lines: SheetLine[]; totals: SheetTotals;
   field_sources?: Record<string, FieldSource>;
+  /** Each file read into the job, with the outcome of that read. */
+  documents?: { key?: string | null; sha256: string; name: string; at: string; report?: ChecklistReport }[];
   broker_notes: string; created_at: string; updated_at: string;
 }
 
@@ -113,6 +123,10 @@ const j = async (r: Response) => {
   if (!r.ok) {
     let detail = "";
     try { detail = await r.text(); } catch {}
+    // A plain message from the server is written for the user: show only that.
+    let said: unknown;
+    try { said = JSON.parse(detail).detail; } catch {}
+    if (typeof said === "string") throw new Error(said);
     throw new Error(`${r.status}${detail ? ` ${detail}` : ""}`);
   }
   return r.json();
@@ -124,7 +138,7 @@ async function fetchWith404Fallback(path: string, init?: RequestInit): Promise<R
   return authFetch(`${FALLBACK_BASE}${path}`, init);
 }
 
-export const setStatus = (id: string, status: string, extra?: { notes?: string; receipt_number?: string; actor?: string }): Promise<Sheet> =>
+export const setStatus = (id: string, status: string, extra?: { notes?: string; receipt_number?: string }): Promise<Sheet> =>
   fetchWith404Fallback(`/${id}/status`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status, ...(extra || {}) }),
@@ -137,8 +151,9 @@ export const listClients = (): Promise<Client[]> =>
 export const getReference = (): Promise<RefData> => fetchWith404Fallback(`/reference`).then(j);
 export const listSheets = (): Promise<Sheet[]> => fetchWith404Fallback(``).then(j);
 export const getSheet = (id: string): Promise<Sheet> => fetchWith404Fallback(`/${id}`).then(j);
-export const createSheet = (seed?: Partial<Sheet>): Promise<Sheet> =>
-  fetchWith404Fallback(``, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(seed || {}) }).then(j);
+/** Calls with the same key open one sheet, however often they are repeated. */
+export const createSheet = (seed: Partial<Sheet>, key: string): Promise<Sheet> =>
+  fetchWith404Fallback(``, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(seed || {}) }).then(j);
 export const deleteSheet = (id: string): Promise<any> =>
   fetchWith404Fallback(`/${id}`, { method: "DELETE" }).then(j);
 
@@ -147,10 +162,11 @@ export const updateHeader = (id: string, patch: Partial<Sheet>): Promise<Sheet> 
 
 export const addLine = (id: string, payload: Partial<SheetLine>): Promise<Sheet> =>
   fetchWith404Fallback(`/${id}/lines`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }).then(j);
-export const updateLine = (id: string, lineNo: number, patch: Partial<SheetLine>): Promise<Sheet> =>
-  fetchWith404Fallback(`/${id}/lines/${lineNo}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) }).then(j);
-export const deleteLine = (id: string, lineNo: number): Promise<Sheet> =>
-  fetchWith404Fallback(`/${id}/lines/${lineNo}`, { method: "DELETE" }).then(j);
+// line_id says which line was meant: numbers shift when a line is deleted.
+export const updateLine = (id: string, line: SheetLine, patch: Partial<SheetLine>): Promise<Sheet> =>
+  fetchWith404Fallback(`/${id}/lines/${line.line_no}?line_id=${line.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) }).then(j);
+export const deleteLine = (id: string, line: SheetLine): Promise<Sheet> =>
+  fetchWith404Fallback(`/${id}/lines/${line.line_no}?line_id=${line.id}`, { method: "DELETE" }).then(j);
 
 export const classify = (id: string, description: string): Promise<{ suggestions: any[] }> =>
   fetchWith404Fallback(`/${id}/classify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ description }) }).then(j);
@@ -207,16 +223,19 @@ export interface ChecklistReport {
   counts: { critical: number; warn: number; ok: number; total: number };
   ready: boolean;
   confidence?: number | null;
+  /** Extraction only. Anything but "complete" must not look like a clean read. */
+  status?: "complete" | "partial";
 }
 
 // Inline extraction: upload a doc, server extracts + auto-populates lines,
 // and returns the updated sheet PLUS a checklist report of what was / wasn't
-// extracted and any permit/risk flags.
+// extracted and any permit/risk flags. Repeating a call with the same key
+// returns the first read; a new upload needs a new key.
 export const uploadExtract = async (
-  id: string, file: File,
+  id: string, file: File, key: string,
 ): Promise<{ sheet: Sheet; report: ChecklistReport }> => {
   const fd = new FormData(); fd.append("file", file);
-  const r = await fetchWith404Fallback(`/${id}/extract`, { method: "POST", body: fd });
+  const r = await fetchWith404Fallback(`/${id}/extract`, { method: "POST", headers: { "Idempotency-Key": key }, body: fd });
   return j(r);
 };
 

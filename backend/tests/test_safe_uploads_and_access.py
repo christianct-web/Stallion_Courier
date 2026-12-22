@@ -246,6 +246,9 @@ def test_only_a_clean_read_goes_to_the_review_queue(client, reader):
     assert saved["status"] == "draft" and saved["extraction"]["status"] == "partial"
     labels = [p["label"] for p in saved["extraction"]["problems"]]
     assert "This document was not read properly" in labels and "Currency" in labels  # the scan assumes USD
+    # Only a read writes the outcome: saving an edited copy can't clear it.
+    client.post("/declarations", json={**saved, "extraction": {"status": "complete", "problems": []}})
+    assert client.get(f"/declarations/{partial['id']}").json()["extraction"] == saved["extraction"]
     # A person can still send it on.
     r = client.patch(f"/declarations/{partial['id']}/review", json={"action": "pending_review"})
     assert r.status_code == 200 and r.json()["status"] == "pending_review"

@@ -2,7 +2,6 @@ import { FormEvent, ReactNode, useEffect, useState } from "react";
 import {
   StallionSession,
   StallionUser,
-  clearSession,
   getSession,
   login,
   verifySession,
@@ -103,27 +102,5 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     return <LoginScreen onLogin={(session) => setUser(session.user)} />;
   }
 
-  const logout = () => {
-    clearSession();
-    window.location.reload();
-  };
-
-  return (
-    <>
-      {children}
-      <div style={{
-        position: "fixed", right: 14, bottom: 14, zIndex: 1000, display: "flex",
-        alignItems: "center", gap: 9, padding: "7px 8px 7px 11px",
-        border: "1px solid rgba(0,0,0,.12)", borderRadius: 999,
-        background: "rgba(255,255,255,.94)", boxShadow: "0 8px 28px rgba(0,0,0,.14)",
-        font: "12px Inter, system-ui, sans-serif", color: "#303734",
-      }}>
-        <span>{user.name} · {user.role}</span>
-        <button onClick={logout} style={{
-          border: 0, borderRadius: 999, padding: "6px 9px", cursor: "pointer",
-          background: "#18211f", color: "#fff", fontSize: 11,
-        }}>Sign out</button>
-      </div>
-    </>
-  );
+  return <>{children}</>;
 }
