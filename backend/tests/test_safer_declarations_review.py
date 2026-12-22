@@ -86,7 +86,7 @@ def _bill(client, did, **req):
 
 
 def _preview(client, did):
-    return client.get(f"/declarations/{did}/brokerage-invoice/breakdown").json()
+    return client.get(f"/declarations/{did}/brokerage-invoice/breakdown?brokerage_fee_ttd=750").json()
 
 
 def _pdf_text(client, reply):
@@ -108,14 +108,15 @@ def test_saved_total_is_billed_and_a_gap_must_be_acknowledged(client):
     text = _pdf_text(client, out.json())
     assert "TT$ 300.00" in text and "TT$ 1,050.00" in text and "TT$ 260.00" in text
     [kept] = client.get(f"/declarations/{did}").json()["brokerage_invoices"]
-    assert kept["acknowledged"]["issues"] == shown["issues"] and kept["acknowledged"]["by"]
+    assert kept["acknowledged"]["figures"] == shown and kept["acknowledged"]["by"]
 
 
 def test_preview_and_pdf_share_one_cif(client):
     did = _approved(client, invoice_value_foreign=100, exchange_rate=7.5, inland_foreign=20, uplift_pct=10)
     shown = _preview(client, did)
-    # Nothing is saved, so both candidate figures are named and a person decides.
-    assert "975.00" in " ".join(shown["issues"]) and "750.00" in " ".join(shown["issues"])
+    # Nothing is saved, so the figure and what went into it are shown and a person decides.
+    assert "975.00" in " ".join(shown["issues"])
+    assert {"label": "Inland charges and uplift", "amount": 30} in shown["valuation"]
     assert _bill(client, did).status_code == 409
     text = _pdf_text(client, _bill(client, did, acknowledged=shown["check"]).json())
     assert f"TT$ {shown['cif_ttd']:,.2f}" in text
@@ -125,8 +126,9 @@ def test_saved_cif_is_never_recalculated(client):
     did = _approved(client, invoice_value_foreign=100, exchange_rate=7.5, inland_foreign=20, uplift_pct=10,
                     cif_local=750, duty=0, surcharge=0, vat=0, customs_user_fee=40, total_assessed=40)
     shown = _preview(client, did)
-    assert shown["cif_ttd"] == 750 and shown["total"] == 40 and shown["issues"] == []
-    assert "TT$ 750.00" in _pdf_text(client, _bill(client, did).json())
+    assert shown["cif_ttd"] == 750 and shown["total"] == 40 and len(shown["issues"]) == 1
+    text = _pdf_text(client, _bill(client, did, acknowledged=shown["check"]).json())
+    assert "TT$ 750.00" in text and "975" not in text
 
 
 @pytest.mark.parametrize("fees, total, clean", [
@@ -174,7 +176,7 @@ def test_rejected_rows_are_reported_before_anything_is_saved(client):
     r = _import(client, data)
     assert r.status_code == 422
     detail = r.json()["detail"]
-    assert detail["rejected_rows"] == [14, 16] and "HAWB-9" in detail["message"]
+    assert [r["row"] for r in detail["rejected"]] == [14, 16] and "HAWB-9" in detail["rejected"][0]["text"]
     assert client.get("/courier/manifests").json()["items"] == []
 
     def send(rows):

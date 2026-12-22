@@ -243,7 +243,7 @@ def test_repeated_create_and_line_delete_hit_the_same_record(client):
 def _approved(client, *more, **ws):
     did = "decl-1"
     client.post("/declarations", json={
-        "id": did, "header": _base_header(consigneeName="Acme Ltd"), "items": [_base_item()],
+        "id": did, "header": _base_header(consigneeName="Acme Ltd", currency="USD"), "items": [_base_item()],
         "worksheet": {"invoice_value_foreign": 5000, "exchange_rate": 6.77, **ws}})
     for action in ("pending_review", "approved", *more):
         r = client.patch(f"/declarations/{did}/review", json={"action": action, "receipt_number": "R-1"})
@@ -284,7 +284,7 @@ def test_pack_and_invoice_asked_for_twice_are_made_once(client, monkeypatch, tmp
         return {"status": "generated", "generatedAt": "now", "documents": [{"ref": f"pack-{len(made) - 1}"}]}
 
     monkeypatch.setattr(documents, "generate_pack", fake_pack)
-    did = _approved(client, duty=0, surcharge=0, vat=0, customs_user_fee=40, total_assessed=40)
+    did = _approved(client, duty=0, surcharge=0, vat=0, customs_user_fee=40, total_assessed=40, cif_local=33850)
 
     packs = [client.post("/pack/generate", json={"declaration_id": did}).json() for _ in range(2)]
     assert packs[0] == packs[1] and len(made) == 1
@@ -314,10 +314,12 @@ def _import(client, data):
                        files={"file": ("m.xlsx", data)})
 
 
-def test_template_reads_formatted_amounts_and_reports_unreadable_ones(client):
-    out = _import(client, _template(("Shoes", "1,234.50"), ("Books", "about 20"))).json()
-    assert [ln["cost_usd"] for ln in out["manifest"]["lines"]] == [1234.50, 0]
-    assert any("Row 11" in w and "about 20" in w for w in out["summary"]["warnings"])
+def test_template_reads_formatted_amounts_and_refuses_unreadable_ones(client):
+    r = _import(client, _template(("Shoes", "1,234.50"), ("Books", "about 20")))
+    [row] = r.json()["detail"]["rejected"]
+    assert r.status_code == 422 and row["row"] == 11 and "about 20" in row["reason"]
+    out = _import(client, _template(("Shoes", "1,234.50"))).json()
+    assert [ln["cost_usd"] for ln in out["manifest"]["lines"]] == [1234.50]
     assert _import(client, _template(("Shoes", 5))).status_code == 409
     assert _import(client, b"PK not a workbook").status_code in (415, 422)
 

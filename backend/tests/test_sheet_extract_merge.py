@@ -62,7 +62,7 @@ def test_invoice_number_fills_blank_reference(monkeypatch):
 def test_second_document_does_not_blank_earlier_fields(monkeypatch):
     sheet = sheet_service.create_sheet({"reference": "JOB-1"})
     client = _client(monkeypatch, [
-        {"invoiceNumber": "INV-881", "consigneeName": "Acme Ltd", "freightCharges": 120},
+        {"invoiceNumber": "INV-881", "consigneeName": "Acme Ltd", "currency": "USD", "freightCharges": 120},
         {"blAwbNumber": "MSCU1234567", "vesselOrFlight": "MSC ANNA"},
     ])
 
@@ -105,7 +105,7 @@ def test_extracted_header_fields_record_their_document(monkeypatch):
 
 def test_line_fallbacks_are_not_marked_extracted(monkeypatch):
     sheet = sheet_service.create_sheet({})
-    client = _client(monkeypatch, [{"lineItems": [{"description": "Epoxy paint", "lineTotal": 100}]}])
+    client = _client(monkeypatch, [{"currency": "USD", "lineItems": [{"description": "Epoxy paint", "lineTotal": 100}]}])
 
     out = _upload(client, sheet["id"]).json()["sheet"]
 
