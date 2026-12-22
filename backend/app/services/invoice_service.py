@@ -14,6 +14,7 @@ from reportlab.platypus import Table, TableStyle
 
 from ..broker_profile import get_broker_profile
 from .doc_branding import draw_stallion_wordmark
+from .worksheet_service import calculate_from_dict
 
 GENERATED_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "generated"
 GENERATED_DIR.mkdir(parents=True, exist_ok=True)
@@ -32,10 +33,6 @@ WHITE       = colors.white
 
 def _fmt(v: float, prefix: str = "TT$") -> str:
     return f"{prefix} {v:,.2f}"
-
-
-def _fmt_usd(v: float) -> str:
-    return f"USD {v:,.2f}"
 
 
 def generate_brokerage_invoice(
@@ -58,22 +55,34 @@ def generate_brokerage_invoice(
     decl_ref  = declaration.get("reference_number") or header.get("declarationRef", "—")
 
     # ── Financial figures ─────────────────────────────────────────────────────
-    ex_rate          = float(worksheet.get("exchange_rate", 6.77) or 6.77)
-    fob_foreign      = float(worksheet.get("fob_foreign") or worksheet.get("invoice_value_foreign", 0) or 0)
-    freight_foreign  = float(worksheet.get("freight_foreign", 0) or 0)
-    ins_foreign      = float(worksheet.get("insurance_foreign", 0) or 0)
-    other_foreign    = float(worksheet.get("other_foreign", 0) or 0)
-    deduction_foreign= float(worksheet.get("deduction_foreign", 0) or 0)
-    cif_foreign      = fob_foreign + freight_foreign + ins_foreign + other_foreign - deduction_foreign
-    cif_ttd          = cif_foreign * ex_rate
-    duty             = float(worksheet.get("duty", 0) or 0)
-    surcharge        = float(worksheet.get("surcharge", 0) or 0)
-    vat              = float(worksheet.get("vat", 0) or 0)
-    extra_fees       = float(worksheet.get("extra_fees_local", 0) or 0)
-    total_assessed   = float(worksheet.get("total_assessed", 0) or (duty + surcharge + vat + extra_fees))
-    customs_user_fee = float(worksheet.get("customs_user_fee", 40) or 40)
-    grand_total_govt = total_assessed + customs_user_fee
+    # The worksheet's own calculation. The user fee is stored under either name
+    # and total_assessed already includes it, so adding it here charged it twice.
+    def _absent(*keys: str) -> bool:
+        return all(worksheet.get(k) in (None, "") for k in keys)
+
+    ws = dict(worksheet)
+    if _absent("exchange_rate"):
+        ws["exchange_rate"] = 6.77
+    if _absent("customs_user_fee", "extra_fees_local"):
+        ws["customs_user_fee"] = 40
+    calc = calculate_from_dict(ws)
+    currency         = header.get("currency") or "USD"
+    ex_rate          = calc["exch"]
+    fob_foreign      = calc["fob_f"]
+    freight_foreign  = calc["freight_f"]
+    ins_foreign      = calc["insurance_f"]
+    cif_foreign      = calc["cif_f"]
+    cif_ttd          = calc["cif_l"]
+    duty             = calc["duty"]
+    surcharge        = calc["surcharge"]
+    vat              = calc["vat"]
+    exam_fees        = calc["ces1"] + calc["ces2"]
+    customs_user_fee = calc["cfu"]
+    grand_total_govt = calc["grand_total"]
     grand_total_all  = grand_total_govt + brokerage_fee_ttd
+
+    def _fmt_foreign(v: float) -> str:
+        return f"{currency} {v:,.2f}"
 
     # ── Date / reference ──────────────────────────────────────────────────────
     now_str   = datetime.now().strftime("%d %B %Y")
@@ -198,7 +207,7 @@ def generate_brokerage_invoice(
     c.setFillColor(GREEN_DARK)
     c.rect(L, y - 14, R - L, 18, fill=1, stroke=0)
     cols_x = [L + 4, L + 200, L + 290, L + 360, L + 440]
-    col_hdrs = ["Description", "HS Code", "Qty", "Gross KG", "Item Value (USD)"]
+    col_hdrs = ["Description", "HS Code", "Qty", "Gross KG", f"Item Value ({currency})"]
     for cx, ch in zip(cols_x, col_hdrs):
         text(cx, y - 10, ch, "Helvetica-Bold", 7, WHITE)
     y -= 18
@@ -224,6 +233,10 @@ def generate_brokerage_invoice(
         text(R - 4,     y - 9, val,  "Helvetica", 7.5, INK_MID, align="right")
         y -= 16
 
+    if len(items) > 20:
+        text(L + 4, y - 7, f"and {len(items) - 20} more items; the totals below cover all of them", "Helvetica-Oblique", 7.5, INK_LIGHT)
+        y -= 10
+
     y -= 10
     line(L, y, R, y)
     y -= 18
@@ -244,12 +257,12 @@ def generate_brokerage_invoice(
         text(col_r, y, amount_str, font, 9, col, align="right")
         y -= row_h
 
-    fin_row("Invoice Value (FOB)",    _fmt_usd(fob_foreign))
+    fin_row("Invoice Value (FOB)",    _fmt_foreign(fob_foreign))
     if freight_foreign:
-        fin_row("Freight",            _fmt_usd(freight_foreign))
+        fin_row("Freight",            _fmt_foreign(freight_foreign))
     if ins_foreign:
-        fin_row("Insurance",          _fmt_usd(ins_foreign))
-    fin_row(f"CIF Value (USD × {ex_rate:.5f})", _fmt_usd(cif_foreign))
+        fin_row("Insurance",          _fmt_foreign(ins_foreign))
+    fin_row(f"CIF Value ({currency} × {ex_rate:.5f})", _fmt_foreign(cif_foreign))
     fin_row("CIF Value (TTD)",        _fmt(cif_ttd))
     y -= 4
     line(col_l, y, col_r, y, BORDER, 0.3)
@@ -260,8 +273,8 @@ def generate_brokerage_invoice(
         fin_row("Import Surcharge",   _fmt(surcharge))
     if vat:
         fin_row("Value Added Tax (VAT)", _fmt(vat))
-    if extra_fees:
-        fin_row("Port / Other Fees",  _fmt(extra_fees))
+    if exam_fees:
+        fin_row("Container Examination Fees", _fmt(exam_fees))
     fin_row("Customs User Fee",       _fmt(customs_user_fee))
 
     y -= 4

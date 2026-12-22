@@ -920,9 +920,12 @@ def to_decl_inputs(sheet: Dict[str, Any]) -> Dict[str, Any]:
         "grossWeight": sheet.get("gross_weight", 0),
         "reference": sheet.get("reference"),
     }
+    exworks = _f(t.get("exworks_usd"))
     worksheet = {
-        "invoice_value_foreign": t.get("exworks_usd", 0),
-        "fob_foreign": t.get("exworks_usd", 0),
+        "invoice_value_foreign": exworks,
+        # Same build-up as _factor, so the XML's total CIF equals its items' CIF.
+        "fob_foreign": exworks + _f(sheet.get("inland_usd")) + exworks * _f(sheet.get("uplift_pct")) / 100,
+        "other_foreign": _f(sheet.get("other_usd")),
         "freight_foreign": _f(sheet.get("freight_usd")),
         "insurance_foreign": _f(sheet.get("insurance_usd")),
         "exchange_rate": _f(sheet.get("exchange_rate"), 1.0),
