@@ -46,6 +46,20 @@ def _pct(v: Any) -> str:
         return "—"
 
 
+def item_taxes(item: Dict[str, Any], exch: float, duty_pct: float, surcharge_pct: float, vat_pct: float) -> Dict[str, float]:
+    """One item's CIF and taxes: the amounts stored on it, or worked out from the rates.
+
+    A stored tax of 0 is worked out again, exactly as the LB-01 worksheet
+    (pack_service) does, so the two never disagree. Whether 0 should stand is a
+    question for the broker; change both together.
+    """
+    cif = float(item.get("cifValue") or 0) or float(item.get("itemValue") or 0) * exch
+    duty = float(item.get("dutyAmount") or cif * duty_pct / 100)
+    surcharge = float(item.get("otherTax") or cif * surcharge_pct / 100)
+    vat = float(item.get("vatAmount") or (cif + duty + surcharge) * vat_pct / 100)
+    return {"cif": cif, "duty": duty, "surcharge": surcharge, "vat": vat, "total": duty + surcharge + vat}
+
+
 def generate_costing_pdf(
     header: Dict[str, Any],
     worksheet: Dict[str, Any],
@@ -349,8 +363,9 @@ def generate_costing_pdf(
     y -= ITH
 
     # Item rows
-    item_total_duty = item_total_srch = item_total_vat = item_total_all = 0.0
+    taxes = [item_taxes(it, exch, duty_pct, surcharge_pct, vat_pct) for it in items]
     ITMH = 14
+    listed = 0
     for idx, item in enumerate(items[:15], start=1):
         bx(ML, y - ITMH, PW, ITMH)
         if idx % 2 == 0:
@@ -359,19 +374,8 @@ def generate_costing_pdf(
 
         hs      = str(item.get("hsCode") or item.get("tarification_hscode_commodity_code") or "")
         desc    = str(item.get("description") or "")
-        i_val   = float(item.get("itemValue") or 0)
-        i_cif   = float(item.get("cifValue") or (i_val * exch))
-        if i_cif == 0:
-            i_cif = i_val * exch
-        i_duty  = float(item.get("dutyAmount") or (i_cif * duty_pct / 100))
-        i_srch  = float(item.get("otherTax")   or (i_cif * surcharge_pct / 100))
-        i_vat   = float(item.get("vatAmount")  or ((i_cif + i_duty + i_srch) * vat_pct / 100))
-        i_total = i_duty + i_srch + i_vat
-
-        item_total_duty += i_duty
-        item_total_srch += i_srch
-        item_total_vat  += i_vat
-        item_total_all  += i_total
+        i_cif, i_duty, i_srch, i_vat, i_total = taxes[idx - 1].values()
+        listed = idx
 
         t(IC["num"] + 2,  y - 9, f"{idx}.", "Helvetica-Bold", 7.5)
         t(IC["hs"]  + 2,  y - 9, hs[:12],   "Helvetica", 7.5)
@@ -385,17 +389,24 @@ def generate_costing_pdf(
         if y < 210:
             break
 
-    # Items totals row
+    # Items totals row. Covers every item, listed or not.
+    item_total_duty, item_total_srch, item_total_vat, item_total_all = (
+        sum(x[k] for x in taxes) for k in ("duty", "surcharge", "vat", "total"))
+    unlisted = len(items) - listed
     ITOTH = 14
     bx(ML, y - ITOTH, PW, ITOTH, lw=0.7)
     bg(ML, y - ITOTH, PW, ITOTH, grey=0.85)
     draw_item_vlines(y, ITOTH)
-    t(ML + 4,          y - 9, "SUBTOTALS", "Helvetica-Bold", 8)
+    t(ML + 4,          y - 9, "SUBTOTALS" + (f" (all {len(items)} items; {unlisted} not listed)" if unlisted else ""), "Helvetica-Bold", 8)
     t(ICR["duty"] - 2, y - 9, _n(item_total_duty), "Helvetica-Bold", 8, align="right")
     t(ICR["surch"]- 2, y - 9, _n(item_total_srch) if item_total_srch else "", "Helvetica-Bold", 8, align="right")
     t(ICR["vat"]  - 2, y - 9, _n(item_total_vat),  "Helvetica-Bold", 8, align="right")
     t(ICR["total"]- 2, y - 9, _n(item_total_all),  "Helvetica-Bold", 8, align="right")
     y -= ITOTH
+    if items and abs(item_total_all - total_govt) > 0.01 * len(items) + 0.02:
+        t(ML + 4, y - 8, f"Line subtotals (TT$ {_n(item_total_all)}) do not match the duties and taxes below "
+          f"(TT$ {_n(total_govt)}). The amounts below are used for the total.", "Helvetica-Oblique", 7)
+        y -= 10
     y -= 5
 
     # ══════════════════════════════════════════════════════════════════════════

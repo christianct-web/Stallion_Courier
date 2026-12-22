@@ -160,7 +160,7 @@ class TestSheetIntegration(unittest.TestCase):
         })
         self.assertEqual(s["lines"][0]["total_tax"], 0.0)
         # remove concession
-        self.ss.update_line(s["id"], 1, {"concession_code": ""})
+        self.ss.update_line(s["id"], s["lines"][0]["id"], {"concession_code": ""})
         s2 = self.ss.get_sheet(s["id"])
         self.assertGreater(s2["lines"][0]["total_tax"], 0.0)
         self.assertEqual(s2["lines"][0]["relief_total"], 0.0)

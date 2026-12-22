@@ -154,7 +154,9 @@ export default function StallionSheetList() {
     ? sheets.find(s => (s.reference || "").trim().toLowerCase() === trimmedRef.toLowerCase())
     : undefined;
 
-  const openNew = () => { setShowNew(true); setCreateError(""); };
+  const newKey = useRef("");
+  // One key per opened form, so a retry returns the job the first try made.
+  const openNew = () => { newKey.current = `${Date.now()}-${Math.random()}`; setShowNew(true); setCreateError(""); };
   const closeNew = () => { setShowNew(false); setRef(""); setCreateError(""); };
 
   const create = async () => {
@@ -165,7 +167,7 @@ export default function StallionSheetList() {
     try {
       const s = await createSheet({
         reference: trimmedRef, customs_regime: choice.regime, declaration_type: choice.declaration_type,
-      });
+      }, `${newKey.current}:${dtype}:${trimmedRef}`);
       nav(`/stallion/sheet/${s.id}?step=${choice.key === "manual" ? "verify" : "documents"}`);
     } catch (e: unknown) {
       setCreateError(e instanceof Error ? e.message : "The server did not accept the new job.");

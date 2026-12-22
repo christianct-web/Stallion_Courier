@@ -5,6 +5,7 @@ import {
   reviewDeclaration,
   upsertDeclaration,
   generateBrokerageInvoice,
+  getInvoiceBreakdown,
   generateCostingFromDeclaration,
   generatePack,
   listClients,
@@ -12,6 +13,8 @@ import {
   STALLION_BASE_URL,
   openAuthenticatedDownload,
   type Client,
+  type HsResult,
+  type InvoiceBreakdown,
 } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
 import { HelpBox, HelpTip, HelpHeading } from "@/components/HelpBox";
@@ -384,6 +387,26 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
   const inkL     = C.inkLight;
   const inkM     = C.inkMid;
 
+  const [bill, setBill]                 = useState<InvoiceBreakdown | null>(null);
+  const [billError, setBillError]       = useState("");
+  const [acknowledged, setAcknowledged] = useState("");
+  const [reload, setReload]             = useState(0);
+  const brokerageFeeNum = parseFloat(brokerageFee) || 0;
+
+  // Any change to the record, client or fee drops the figures and the tick with them.
+  useEffect(() => {
+    let current = true;
+    setBill(null);
+    setBillError("");
+    setAcknowledged("");
+    const t = window.setTimeout(() => {
+      getInvoiceBreakdown(decl.id, brokerageFeeNum, selectedClientId)
+        .then(b => { if (current) setBill(b); })
+        .catch(e => { if (current) setBillError(e?.said || "The figures could not be loaded."); });
+    }, 300);
+    return () => { current = false; window.clearTimeout(t); };
+  }, [decl.id, decl.worksheet, decl.items, decl.header, brokerageFeeNum, selectedClientId, reload]);
+
   useEffect(() => {
     listClients().then(setClients).catch(() => {});
     // Pre-fill client from consignee code
@@ -405,26 +428,25 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
     setGenerating(true);
     try {
       const res = await generateBrokerageInvoice(decl.id, {
-        brokerage_fee_ttd: parseFloat(brokerageFee) || 0,
+        brokerage_fee_ttd: brokerageFeeNum,
         notes: invNotes,
         client_id: selectedClientId || undefined,
+        acknowledged: acknowledged || undefined,
       });
       setGenerated(res);
       setPastInvoices(p => [...p, { docId: res.doc_id, generatedAt: new Date().toISOString(), brokerageFee: parseFloat(brokerageFee) || 0 }]);
     } catch (e: any) {
-      alert(e.message || "Generation failed");
+      // Refused because the saved figures changed after they were shown here.
+      if (e.status === 409) setReload(n => n + 1);
+      alert(e.status === 409 ? "The figures have changed. Check them again before issuing the invoice." : e.said || e.message || "Generation failed");
     } finally {
       setGenerating(false);
     }
   }
 
   const selectedClient = clients.find(c => c.id === selectedClientId);
-  const ws = decl.worksheet || {};
-  const cifTTD = typeof ws.cif_local === "number" ? ws.cif_local : 0;
-  const totalAssessed = typeof ws.total_assessed === "number" ? ws.total_assessed : 0;
-  const custUserFee = typeof ws.customs_user_fee === "number" ? ws.customs_user_fee : 40;
-  const brokerageFeeNum = parseFloat(brokerageFee) || 0;
-  const grandTotal = totalAssessed + custUserFee + brokerageFeeNum;
+  const ttd = (n: number) => `TT$ ${n.toLocaleString("en-TT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const blocked = generating || !bill || (bill.issues.length > 0 && acknowledged !== bill.check);
 
   const rowStyle = { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "7px 0", borderBottom: `1px solid ${paperB}` };
   const labelStyle: React.CSSProperties = { fontFamily: "'Fraunces', serif", fontSize: 13, color: inkM };
@@ -499,9 +521,14 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
       {/* Summary */}
       <div style={{ background: paperAlt, border: `1px solid ${paperB}`, borderRadius: 6, padding: "14px 16px" }}>
         <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, letterSpacing: "0.1em", color: inkL, marginBottom: 10 }}>INVOICE SUMMARY</div>
-        <div style={rowStyle}><span style={labelStyle}>CIF Value (TTD)</span><span style={valStyle}>{cifTTD ? `TT$ ${cifTTD.toLocaleString("en-TT", { minimumFractionDigits: 2 })}` : "—"}</span></div>
-        <div style={rowStyle}><span style={labelStyle}>Duty + Surcharge + VAT</span><span style={valStyle}>{totalAssessed ? `TT$ ${totalAssessed.toLocaleString("en-TT", { minimumFractionDigits: 2 })}` : "—"}</span></div>
-        <div style={rowStyle}><span style={labelStyle}>Customs User Fee</span><span style={valStyle}>TT$ {custUserFee.toFixed(2)}</span></div>
+        {bill?.valuation.map(v => (
+          <div key={v.label} style={rowStyle}><span style={labelStyle}>{v.label}</span><span style={valStyle}>{bill.currency} {v.amount.toLocaleString("en-TT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>
+        ))}
+        <div style={rowStyle}><span style={labelStyle}>CIF Value (TTD)</span><span style={valStyle}>{bill ? ttd(bill.cif_ttd) : "—"}</span></div>
+        {bill?.charges.map(c => (
+          <div key={c.label} style={rowStyle}><span style={labelStyle}>{c.label}</span><span style={valStyle}>{ttd(c.amount)}</span></div>
+        ))}
+        <div style={rowStyle}><span style={labelStyle}>Total Government Charges</span><span style={valStyle}>{bill ? ttd(bill.total) : "—"}</span></div>
         <div style={{ ...rowStyle, borderBottom: "none", paddingTop: 10 }}>
           <span style={{ ...labelStyle, fontWeight: 700, color: ink }}>Brokerage Fee</span>
           <span style={{ ...valStyle, color: green }}>{brokerageFeeNum ? `TT$ ${brokerageFeeNum.toFixed(2)}` : "—"}</span>
@@ -509,16 +536,35 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
         <div style={{ marginTop: 10, padding: "10px 12px", background: green, borderRadius: 4, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span style={{ fontFamily: "'Fraunces', serif", fontWeight: 700, fontSize: 14, color: "#fff" }}>Total Amount Due</span>
           <span style={{ fontFamily: "'JetBrains Mono', monospace", fontWeight: 700, fontSize: 15, color: "#fff" }}>
-            TT$ {grandTotal.toLocaleString("en-TT", { minimumFractionDigits: 2 })}
+            {bill ? ttd(bill.amount_due) : "—"}
           </span>
         </div>
       </div>
 
+      {billError && (
+        <div role="alert" style={{ ...labelStyle, color: C.critBorder }}>
+          {billError}{" "}
+          <button onClick={() => setReload(n => n + 1)} style={{ background: "none", border: "none", padding: 0, color: green, textDecoration: "underline", cursor: "pointer", font: "inherit" }}>Try again</button>
+        </div>
+      )}
+      {bill && bill.issues.length > 0 && (
+        <div style={{ background: paperAlt, border: `1px solid ${C.pending}`, borderRadius: 6, padding: "12px 16px" }}>
+          <div style={{ ...labelStyle, fontWeight: 700, color: ink }}>Check before issuing</div>
+          <ul style={{ ...labelStyle, margin: "6px 0 10px", paddingLeft: 18 }}>
+            {bill.issues.map(i => <li key={i}>{i}</li>)}
+          </ul>
+          <label style={{ ...labelStyle, color: ink, display: "flex", gap: 8, cursor: "pointer" }}>
+            <input type="checkbox" checked={acknowledged === bill.check} onChange={e => setAcknowledged(e.target.checked ? bill.check : "")} />
+            I have checked these figures and they are right to bill. My name is kept with the invoice.
+          </label>
+        </div>
+      )}
+
       {/* Generate button */}
       <button
         onClick={handleGenerate}
-        disabled={generating}
-        style={{ padding: "11px 24px", background: generating ? "#2E7D52" : green, border: "none", borderRadius: 4, color: "#fff", fontFamily: "'Fraunces', serif", fontSize: 14, fontWeight: 700, cursor: generating ? "default" : "pointer" }}
+        disabled={blocked}
+        style={{ opacity: blocked ? 0.6 : 1, padding: "11px 24px", background: generating ? "#2E7D52" : green, border: "none", borderRadius: 4, color: "#fff", fontFamily: "'Fraunces', serif", fontSize: 14, fontWeight: 700, cursor: blocked ? "default" : "pointer" }}
       >
         {generating ? "Generating…" : "Generate Brokerage Invoice PDF"}
       </button>
@@ -583,6 +629,16 @@ function ReviewPanel({
   // Editable worksheet rate overrides (applied by HS lookup or manually)
   const [editWorksheet, setEditWorksheet] = useState<Record<string, number>>({});
   const wsRate = (key: string) => key in editWorksheet ? editWorksheet[key] : ((decl.worksheet ?? {})[key] ?? "");
+  const applyHsRates = (r: HsResult) => {
+    // Never fill in a rate the tariff doesn't confirm.
+    if (r.needsReview || typeof r.dutyPct !== "number") {
+      window.alert("The tariff has no confirmed rate for this code. The rates were not changed: check them by hand.");
+      return;
+    }
+    setEditWorksheet(p => ({
+      ...p, duty_rate_pct: r.dutyPct!, surcharge_rate_pct: r.surchargePct ?? 0, vat_rate_pct: r.vatPct ?? 12.5,
+    }));
+  };
   const setWsRate = (key: string, val: string) => setEditWorksheet(p => ({ ...p, [key]: Number(val) }));
 
   // Editable items — full mutable copy so add/remove/edit all work uniformly
@@ -829,12 +885,7 @@ function ReviewPanel({
                       setItemField(0, "hsCode", code);
                       setHsSearchIdx(null);
                       if (result) {
-                        setEditWorksheet(p => ({
-                          ...p,
-                          duty_rate_pct:      result.dutyPct      ?? p.duty_rate_pct      ?? 0,
-                          surcharge_rate_pct: result.surchargePct ?? p.surcharge_rate_pct ?? 0,
-                          vat_rate_pct:       result.vatPct       ?? p.vat_rate_pct       ?? 12.5,
-                        }));
+                        applyHsRates(result);
                       }
                     }}
                     onClose={() => setHsSearchIdx(null)}
@@ -989,12 +1040,7 @@ function ReviewPanel({
                         setItemField(i, "hsCode", code);
                         setHsSearchIdx(null);
                         if (result) {
-                          setEditWorksheet(p => ({
-                            ...p,
-                            duty_rate_pct:      result.dutyPct      ?? p.duty_rate_pct      ?? 0,
-                            surcharge_rate_pct: result.surchargePct ?? p.surcharge_rate_pct ?? 0,
-                            vat_rate_pct:       result.vatPct       ?? p.vat_rate_pct       ?? 12.5,
-                          }));
+                          applyHsRates(result);
                         }
                       }}
                       onClose={() => setHsSearchIdx(null)}

@@ -152,6 +152,8 @@ export interface ThnSuggestion {
   /** Set by the matcher when the result is a low-confidence guess /
    *  last-resort fallback the broker should verify before finalising. */
   needs_review?: boolean;
+  /** The tariff's own entry for this code is not confirmed. */
+  tariff_needs_review?: boolean;
 }
 
 export interface ClassifyResponse {
@@ -225,19 +227,36 @@ export interface UploadTemplateResult {
   };
 }
 
+/** Rows that hold data but can't be imported. Nothing was saved. */
+export class RowsRejected extends Error {
+  rows: { row: number; reason: string; text: string }[];
+  /** How many other rows could be imported without these. */
+  importable: number;
+  warnings: string[];
+  constructor(detail: { message: string; rejected: RowsRejected["rows"]; importable: number; warnings: string[] }) {
+    super(detail.message);
+    this.rows = detail.rejected;
+    this.importable = detail.importable;
+    this.warnings = detail.warnings;
+  }
+}
+
 /**
  * Upload a TTPOST express-consignment XLSX template. The system parses it,
- * creates a manifest, and auto-classifies each line.
+ * creates a manifest, and auto-classifies each line. Rows it can't use throw
+ * RowsRejected; pass exactly those rows in `leaveOutRows` to import the rest.
  */
 export async function uploadTemplate(
   file: File,
   arrivalDate: string,
   exchRate: number,
+  leaveOutRows: number[] = [],
 ): Promise<UploadTemplateResult> {
   const form = new FormData();
   form.append("file", file);
   form.append("arrival_date", arrivalDate);
   form.append("exch_rate", String(exchRate));
+  form.append("leave_out_rows", leaveOutRows.join(","));
 
   const res = await authFetch(`${STALLION_BASE_URL}/courier/manifests/from-template`, {
     method: "POST",
@@ -245,6 +264,7 @@ export async function uploadTemplate(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
+    if (err.detail?.rejected) throw new RowsRejected(err.detail);
     throw new Error(extractErrorMessage(err, `Upload failed (${res.status})`));
   }
   return res.json();
@@ -293,10 +313,11 @@ export async function addLine(
 
 export async function updateLine(
   manifestId: string,
-  lineNo: number,
+  line: CourierLine,
   patch: Partial<CourierLine>,
 ): Promise<CourierLine> {
-  return courierApi(`/courier/manifests/${manifestId}/lines/${lineNo}`, {
+  // line_id says which line was meant: numbers shift when a line is deleted.
+  return courierApi(`/courier/manifests/${manifestId}/lines/${line.line_no}?line_id=${line.id}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
   });
@@ -304,9 +325,9 @@ export async function updateLine(
 
 export async function deleteLine(
   manifestId: string,
-  lineNo: number,
+  line: CourierLine,
 ): Promise<{ ok: boolean }> {
-  return courierApi(`/courier/manifests/${manifestId}/lines/${lineNo}`, {
+  return courierApi(`/courier/manifests/${manifestId}/lines/${line.line_no}?line_id=${line.id}`, {
     method: "DELETE",
   });
 }

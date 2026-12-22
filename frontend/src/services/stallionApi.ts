@@ -92,6 +92,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/** `said` is the server's own message, when it wrote one for the user. */
+export class ApiError extends Error {
+  constructor(path: string, public status: number, public said = "") { super(`${path} failed (${status})`); }
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const request = () =>
     fetch(`${BASE_URL}${path}`, {
@@ -124,7 +129,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
       if (!retryRes.ok) throw new Error(`${path} failed (${retryRes.status})`);
       return (await retryRes.json()) as T;
     }
-    throw new Error(`${path} failed (${res.status})`);
+    const detail = (await res.json().catch(() => null))?.detail;
+    throw new ApiError(path, res.status, typeof detail === "string" ? detail : detail?.message);
   }
 
   return (await res.json()) as T;
@@ -286,14 +292,15 @@ export async function upsertDeclaration(payload: Record<string, unknown>) {
   });
 }
 
-export async function extractDocuments(files: File[], mode: "batch" | "separate" = "batch") {
+/** Repeating a call with the same key returns the first result. A new upload needs a new key. */
+export async function extractDocuments(files: File[], mode: "batch" | "separate", key: string) {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
   form.append("mode", mode);
 
   const res = await fetch(`${BASE_URL}/extract/documents`, {
     method: "POST",
-    headers: authHeaders(), // no Content-Type: browser sets multipart boundary
+    headers: authHeaders({ "Idempotency-Key": key }), // no Content-Type: browser sets multipart boundary
     body: form,
   });
 
@@ -341,9 +348,11 @@ export interface HsResult {
   code: string;
   description: string;
   dutyRate: string;
-  dutyPct?: number;
-  surchargePct?: number;
-  vatPct?: number;
+  /** null when the local tariff has no such code: the AI only suggested it. */
+  dutyPct?: number | null;
+  surchargePct?: number | null;
+  vatPct?: number | null;
+  needsReview?: boolean;
   notes: string;
 }
 
@@ -455,6 +464,26 @@ export async function deleteClient(id: string): Promise<void> {
 
 // ─── Brokerage invoice ─────────────────────────────────────────────────────
 
+/** What the invoice will bill, from the server: the PDF prints the same figures. */
+export interface InvoiceBreakdown {
+  currency: string;
+  exchange_rate: number;
+  /** Goods value, charges and CIF in `currency`. */
+  valuation: { label: string; amount: number }[];
+  cif_ttd: number;
+  charges: { label: string; amount: number }[];
+  total: number;
+  brokerage_fee: number;
+  amount_due: number;
+  /** Doubts a person must acknowledge, by sending `check` back, before the invoice is issued.
+      `check` is for this declaration, fee and figures only. */
+  issues: string[];
+  check: string;
+}
+
+export const getInvoiceBreakdown = (declarationId: string, fee: number, clientId: string): Promise<InvoiceBreakdown> =>
+  api(`/declarations/${declarationId}/brokerage-invoice/breakdown?${new URLSearchParams({ brokerage_fee_ttd: String(fee), client_id: clientId })}`);
+
 export async function generateBrokerageInvoice(
   declarationId: string,
   payload: {
@@ -462,6 +491,7 @@ export async function generateBrokerageInvoice(
     invoice_number?: string;
     notes?: string;
     client_id?: string;
+    acknowledged?: string;
   }
 ): Promise<{ ok: boolean; doc_id: string; download_url: string }> {
   return api(`/declarations/${declarationId}/brokerage-invoice`, {

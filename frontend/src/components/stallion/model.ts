@@ -164,3 +164,21 @@ export function relTime(iso?: string): string {
   if (d < 30) return `${d}d ago`;
   return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
+
+/** Rates to put on a line when a code is picked. None when the tariff has no
+ *  confirmed rate: the person enters it, and the line stays flagged until then. */
+export function ratesFor(t: { duty_rate?: number; exemption_class?: string; unknown?: boolean; unconfirmed?: boolean }):
+  { duty_pct?: number; vat_pct?: number } {
+  if (t.unknown || t.unconfirmed || t.duty_rate === undefined) return {};
+  return {
+    duty_pct: Number((t.duty_rate * 100).toFixed(4)),
+    vat_pct: t.exemption_class === "full_exempt" ? 0 : 12.5,
+  };
+}
+
+export function tariffNote(c?: { status: string; tariff_pct: number | null; source: string }): string {
+  if (!c || c.status === "none") return "";
+  if (c.status === "unknown") return "Code not in the tariff";
+  if (c.status === "unconfirmed") return "Tariff rate not confirmed";
+  return c.status === "match" ? `As in ${c.source}` : `${c.source}: ${c.tariff_pct}%`;
+}

@@ -8,7 +8,7 @@ import {
   AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { formatDistanceToNow, format, isToday, isYesterday } from "date-fns";
 
 // ─── Design tokens ──────────────────────────────────────────────────────────
@@ -317,9 +317,10 @@ export default function DeclarationsList() {
   );
 
   // ── Actions ────────────────────────────────────────────────────────────────
+  const newKey = useRef(`${Date.now()}-${Math.random()}`);
   const handleNew = async () => {
     try {
-      const s = await createSheet({});
+      const s = await createSheet({}, newKey.current);
       navigate(`/stallion/sheet/${s.id}`);
     } catch (e: any) {
       const msg = e?.message ? String(e.message) : "Could not create declaration.";
@@ -333,8 +334,8 @@ export default function DeclarationsList() {
     try {
       await deleteDeclaration(deleteId);
       setBackendDeclarations(prev => prev.filter((d: any) => d.id !== deleteId));
-    } catch {
-      // silent
+    } catch (e: any) {
+      window.alert(`Not deleted. ${e?.message || "Try again."}`);
     }
     setDeleteId(null);
   };

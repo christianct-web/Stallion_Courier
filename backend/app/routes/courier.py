@@ -18,6 +18,7 @@ from ..services import (
     courier_service,
     courier_template_parser,
 )
+from ..services.upload_guard import read_workbook
 
 router = APIRouter(prefix="/courier", tags=["courier"])
 
@@ -44,10 +45,11 @@ def manifests_create(req: Dict[str, Any]):
 
 
 @router.post("/manifests/from-template")
-async def manifests_from_template(
+def manifests_from_template(
     file: UploadFile = File(...),
     arrival_date: str = Form(...),
     exch_rate: float = Form(...),
+    leave_out_rows: str = Form(""),
 ):
     """
     Upload a TTPOST express-consignment Excel and create a manifest from it.
@@ -57,15 +59,13 @@ async def manifests_from_template(
     Each line is auto-classified with the matcher; suggestions and confidence
     are stored on the line so the UI can color-code and offer alternatives.
 
+    Rows that hold data but can't be imported are refused with a list before
+    anything is saved. Sending exactly those rows back in `leave_out_rows`
+    ("14,16") imports the rest.
+
     Returns the full created manifest including any parser warnings.
     """
-    try:
-        content = await file.read()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read upload: {e}")
-
-    if not content:
-        raise HTTPException(status_code=400, detail="Empty file")
+    content = read_workbook(file)
 
     try:
         parsed = courier_template_parser.parse_ttpost_template(content)
@@ -83,12 +83,13 @@ async def manifests_from_template(
             ),
         )
 
-    existing = courier_service.list_manifests()
-    if any(m.get("manifest_no") == manifest_no for m in existing):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Manifest {manifest_no} already exists. Delete it first or rename.",
-        )
+    rejected = parsed["rejected"]
+    importable = len(parsed["lines"])
+    if rejected and (not importable or leave_out_rows != ",".join(str(r["row"]) for r in rejected)):
+        raise HTTPException(status_code=422, detail={
+            "message": f"{len(rejected)} row{'' if len(rejected) == 1 else 's'} can't be imported. Nothing was saved. "
+                       + ("Correct the file, or import the rest without them." if importable else "Correct the file."),
+            "rejected": rejected, "importable": importable, "warnings": parsed["warnings"]})
 
     try:
         manifest = courier_service.create_manifest({
@@ -97,38 +98,23 @@ async def manifests_from_template(
             "exch_rate": exch_rate,
             "cargo_reporter": parsed["cargo_reporter"] or "TTPOST",
             "notes": f"Imported from {file.filename} ({len(parsed['lines'])} lines)",
-        })
+        }, lines=parsed["lines"])
+    except courier_service.ManifestExists:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Manifest {manifest_no} already exists. Delete it first or rename.",
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    added = 0
-    skipped: list[str] = []
-    for line_data in parsed["lines"]:
-        try:
-            courier_service.add_line_with_auto_thn(manifest["id"], {
-                "hawb": line_data["hawb"],
-                "shipper": line_data["shipper"],
-                "importer": line_data["importer"],
-                "description": line_data["description"],
-                "thn": line_data.get("thn", ""),
-                "packages": line_data["packages"],
-                "weight_kg": line_data["weight_kg"],
-                "cost_usd": line_data["cost_usd"],
-                "freight_usd": line_data["freight_usd"],
-            })
-            added += 1
-        except Exception as e:
-            skipped.append(f"row {line_data.get('source_row', '?')}: {e}")
-
-    fresh = courier_service.get_manifest(manifest["id"])
     return {
-        "manifest": fresh,
+        "manifest": manifest,
         "summary": {
             "manifest_no": manifest_no,
-            "lines_in_file": len(parsed["lines"]),
-            "lines_imported": added,
-            "lines_skipped": len(skipped),
-            "skipped_details": skipped,
+            "lines_in_file": len(parsed["lines"]) + len(rejected),
+            "lines_imported": len(manifest["lines"]),
+            "lines_skipped": len(rejected),
+            "skipped_details": [f"Row {r['row']} {r['reason']}: {r['text']}" for r in rejected],
             "warnings": parsed["warnings"],
         },
     }
@@ -182,27 +168,30 @@ def lines_create(manifest_id: str, req: Dict[str, Any]):
     Add a line to a manifest. If `auto_classify=true` is passed, the
     matcher will attempt to fill in the THN from the description.
     """
-    auto = bool(req.pop("auto_classify", False))
-    if auto:
-        line = courier_service.add_line_with_auto_thn(manifest_id, req)
-    else:
-        line = courier_service.add_line(manifest_id, req)
+    add = courier_service.add_line_with_auto_thn if req.pop("auto_classify", False) else courier_service.add_line
+    try:
+        line = add(manifest_id, req)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not line:
         raise HTTPException(status_code=404, detail="Manifest not found")
     return line
 
 
 @router.patch("/manifests/{manifest_id}/lines/{line_no}")
-def lines_update(manifest_id: str, line_no: int, req: Dict[str, Any]):
-    line = courier_service.update_line(manifest_id, line_no, req)
+def lines_update(manifest_id: str, line_no: int, req: Dict[str, Any], line_id: str):
+    try:
+        line = courier_service.update_line(manifest_id, line_id, req)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not line:
         raise HTTPException(status_code=404, detail="Manifest or line not found")
     return line
 
 
 @router.delete("/manifests/{manifest_id}/lines/{line_no}")
-def lines_delete(manifest_id: str, line_no: int):
-    if not courier_service.delete_line(manifest_id, line_no):
+def lines_delete(manifest_id: str, line_no: int, line_id: str):
+    if not courier_service.delete_line(manifest_id, line_id):
         raise HTTPException(status_code=404, detail="Manifest or line not found")
     return {"ok": True}
 
