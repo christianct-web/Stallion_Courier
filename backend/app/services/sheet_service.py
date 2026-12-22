@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -537,55 +537,102 @@ def _new_line(payload: Optional[Dict[str, Any]],
     return row
 
 
-def document_already_read(sheet: Dict[str, Any], sha256: str) -> bool:
-    """True while lines this exact file produced are still on the job. Deleting
-    them lets it be read again."""
-    on_job = {l["id"] for l in sheet.get("lines", [])}
-    return any(d["sha256"] == sha256 and on_job & set(d["line_ids"]) for d in sheet.get("documents") or [])
+def standing_document(sheet: Dict[str, Any], sha256: str) -> Optional[Dict[str, Any]]:
+    """The earlier read of this exact file, while its result is still on the job.
+    Deleting every line it produced lets it be read afresh."""
+    doc = next((d for d in sheet.get("documents") or [] if d["sha256"] == sha256), None)
+    if doc and doc["line_ids"] and not {l["id"] for l in sheet["lines"]} & set(doc["line_ids"]):
+        return None
+    return doc
 
 
-def apply_extraction(sheet_id: str, *, name: str, sha256: str,
-                     lines: List[Dict[str, Any]], header: Dict[str, Any]):
+def can_read_again(sheet: Dict[str, Any], doc: Dict[str, Any]) -> bool:
+    """Only a partial read is replaced, and never over lines a person has touched."""
+    own = [l for l in sheet["lines"] if l["id"] in doc["line_ids"]]
+    touched = len(own) < len(doc["line_ids"]) or any(
+        src.get("source") == "manual" for l in own for src in (l.get("field_sources") or {}).values())
+    return doc["report"]["status"] == "partial" and not touched
+
+
+def _no_worse(new: Dict[str, Any], new_lines: int, old: Dict[str, Any]) -> bool:
+    def scan_only(report: Dict[str, Any]) -> bool:
+        return any(i.get("field") == "extraction" for i in report.get("items") or [])
+
+    if new["status"] == "complete":
+        return True
+    return new_lines >= len(old["line_ids"]) and (scan_only(old["report"]) or not scan_only(new))
+
+
+_MONEY_FIELDS = ("currency", "exchange_rate", "freight_usd", "insurance_usd", "other_usd", "inland_usd")
+
+
+def apply_extraction(sheet_id: str, *, name: str, sha256: str, lines: List[Dict[str, Any]],
+                     header: Dict[str, Any], report: Callable[[List[Dict[str, Any]], int], Dict[str, Any]]):
     """Write one document's lines and header fields in a single transaction.
 
     `lines` are {"values", "found"} pairs; only `found` fields are attributed to
-    the document. Returns (sheet, duplicate, conflicts): a file already on the
-    job changes nothing, and a field a person entered is kept, not overwritten.
+    the document. `report(conflicts, other_lines)` builds the outcome, which is
+    stored with the document. Returns (sheet, standing): `standing` is the
+    earlier read of the same file when that one was kept and nothing was written.
+    A value a person entered is kept, and a document in another currency is refused.
     """
     from ..repository import sheets_repo
     doc = {"source": "extracted", "doc": name}
-    result: Dict[str, Any] = {"duplicate": False, "conflicts": []}
+    result: Dict[str, Any] = {"standing": None}
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
         assert_editable(sheet)
         _migrate_sheet(sheet)
-        if document_already_read(sheet, sha256):
-            result["duplicate"] = True
+        earlier = standing_document(sheet, sha256)
+        if earlier and not (can_read_again(sheet, earlier) and _no_worse(report([], 0), len(lines), earlier)):
+            result["standing"] = earlier
             return sheet
+        replaced = set(earlier["line_ids"]) if earlier else set()
+        others = [l for l in sheet["lines"] if l["id"] not in replaced]
+        sources = sheet["field_sources"]
+
+        def own(k: str) -> bool:  # set by the read now being replaced
+            src = sources.get(k) or {}
+            return bool(earlier) and src.get("source") == "extracted" and src.get("doc") == name
+
+        fields, conflicts = dict(header), []
+        new_cur, cur = str(header.get("currency") or "").upper(), str(sheet.get("currency") or "").upper()
+        if new_cur and cur and new_cur != cur:
+            has_money = header.get("freight_usd") is not None or any("exworks_usd" in ln["found"] for ln in lines)
+            chosen = any(k in sources and not own(k) for k in _MONEY_FIELDS) or any(_f(l.get("exworks_usd")) for l in others)
+            if chosen and has_money:
+                raise HTTPException(409, (
+                    f"{name} is in {new_cur} but this job is in {cur}. Nothing was added. Enter its lines by hand in "
+                    f"{cur}, open a separate job for it, or change the job's currency first and check every amount "
+                    "and the exchange rate already on it."))
+            if chosen:
+                conflicts.append({"field": "currency", "current": cur, "document": new_cur, "kept": True})
+                del fields["currency"]
+
         rows = [_new_line(ln["values"], {k: doc for k in ln["found"]}) for ln in lines]
-        sheet["lines"].extend(rows)
+        sheet["lines"] = others + rows
         _renumber(sheet["lines"])
         record = _stamp(doc)
-        sheet["documents"].append({"sha256": sha256, "name": name, "at": record["at"],
-                                   "line_ids": [r["id"] for r in rows]})
-        for k, v in header.items():
-            current, src = sheet.get(k), sheet["field_sources"].get(k) or {}
-            differs = current not in (None, "") and str(current) != str(v)
-            if src and differs:
-                kept = src.get("source") == "manual"
-                result["conflicts"].append({"field": k, "current": current, "document": v, "kept": kept})
-                if kept:
-                    continue
+        for k, v in fields.items():
+            current, src = sheet.get(k), sources.get(k) or {}
+            manual = src.get("source") == "manual"
+            if src and not own(k) and current not in (None, "") and str(current) != str(v):
+                conflicts.append({"field": k, "current": current, "document": v, "kept": manual})
+            if manual and current not in (None, ""):
+                continue  # even when they agree, it stays the person's value
             sheet[k] = v
-            sheet["field_sources"][k] = record
+            sources[k] = record
         # The invoice number only stands in for a job reference nobody gave.
         if not str(sheet.get("reference") or "").strip() and header.get("invoice_no"):
             sheet["reference"] = header["invoice_no"]
-            sheet["field_sources"]["reference"] = record
+            sources["reference"] = record
+        sheet["documents"] = [d for d in sheet["documents"] if d["sha256"] != sha256] + [{
+            "sha256": sha256, "name": name, "at": record["at"], "line_ids": [r["id"] for r in rows],
+            "report": report(conflicts, len(others))}]
         return recompute(sheet)
 
     sheet = sheets_repo.update(sheet_id, _mutate)
-    return sheet, result["duplicate"], result["conflicts"]
+    return sheet, result["standing"]
 
 
 def add_line(sheet_id: str, payload: Dict[str, Any] | None = None,
@@ -604,14 +651,9 @@ def add_line(sheet_id: str, payload: Dict[str, Any] | None = None,
     return sheets_repo.update(sheet_id, _mutate)
 
 
-def _is_line(line: Dict[str, Any], line_no: int, line_id: Optional[str]) -> bool:
-    # Numbers shift when a line is deleted; the id says which line was meant.
-    return line["id"] == line_id if line_id else line["line_no"] == line_no
-
-
-def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
-                source: Optional[Dict[str, Any]] = None,
-                line_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+# Lines are changed by id only: numbers shift when a line is deleted.
+def update_line(sheet_id: str, line_id: str, patch: Dict[str, Any],
+                source: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     from ..repository import sheets_repo
     record = _stamp(source)
 
@@ -620,7 +662,7 @@ def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
         assert_editable(sheet)
-        line = next((l for l in sheet["lines"] if _is_line(l, line_no, line_id)), None)
+        line = next((l for l in sheet["lines"] if l["id"] == line_id), None)
         if not line:
             raise _NoLine
         if "duty_pct" not in patch and patch.get("hs_code", line.get("hs_code")) != line.get("hs_code"):
@@ -640,12 +682,12 @@ def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
         return None
 
 
-def delete_line(sheet_id: str, line_no: int, line_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def delete_line(sheet_id: str, line_id: str) -> Optional[Dict[str, Any]]:
     from ..repository import sheets_repo
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
         assert_editable(sheet)
-        sheet["lines"] = [l for l in sheet["lines"] if not _is_line(l, line_no, line_id)]
+        sheet["lines"] = [l for l in sheet["lines"] if l["id"] != line_id]
         _renumber(sheet["lines"])
         recompute(sheet)
         return sheet

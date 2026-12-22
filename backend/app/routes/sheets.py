@@ -13,8 +13,8 @@ Endpoints:
     DELETE /sheets/{id}                  delete
     POST   /sheets/{id}/recompute        force recompute
     POST   /sheets/{id}/lines            add line
-    PATCH  /sheets/{id}/lines/{line_no}  edit line (inline grid edit)
-    DELETE /sheets/{id}/lines/{line_no}  delete line
+    PATCH  /sheets/{id}/lines/{line_no}?line_id=  edit line (inline grid edit)
+    DELETE /sheets/{id}/lines/{line_no}?line_id=  delete line
     POST   /sheets/{id}/classify         HS lookup from description (reuses tariff_service)
     GET    /sheets/{id}/worksheet        download XLSX/PDF worksheet
     POST   /sheets/{id}/xml              generate C82 SAD XML
@@ -23,7 +23,7 @@ Endpoints:
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, UploadFile, File
 from fastapi.responses import Response
@@ -141,16 +141,16 @@ def lines_add(sheet_id: str, req: Dict[str, Any] | None = None):
 
 
 @router.patch("/{sheet_id}/lines/{line_no}")
-def lines_update(sheet_id: str, line_no: int, req: Dict[str, Any], line_id: Optional[str] = None):
-    s = sheet_service.update_line(sheet_id, line_no, req, source=_manual(), line_id=line_id)
+def lines_update(sheet_id: str, line_no: int, req: Dict[str, Any], line_id: str):
+    s = sheet_service.update_line(sheet_id, line_id, req, source=_manual())
     if not s:
         raise HTTPException(404, "Sheet or line not found")
     return s
 
 
 @router.delete("/{sheet_id}/lines/{line_no}")
-def lines_delete(sheet_id: str, line_no: int, line_id: Optional[str] = None):
-    s = sheet_service.delete_line(sheet_id, line_no, line_id=line_id)
+def lines_delete(sheet_id: str, line_no: int, line_id: str):
+    s = sheet_service.delete_line(sheet_id, line_id)
     if not s:
         raise HTTPException(404, "Sheet or line not found")
     return s
@@ -182,8 +182,9 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
 
     sheet_service.assert_editable(s)
     [doc] = await read_uploads([file])
-    if sheet_service.document_already_read(s, doc.sha256):
-        return _already_read(s, doc.name)
+    standing = sheet_service.standing_document(s, doc.sha256)
+    if standing and not sheet_service.can_read_again(s, standing):
+        return _already_read(s, standing)
 
     # Looked up here, not bound at import, so tests can stand in for the AI.
     parsed = await run_extraction([doc], ai=_extract_with_claude, scan=_fallback_extract)
@@ -242,41 +243,45 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
         "freight_usd": _first("freightCharges"),
     }
     header = {k: v for k, v in extracted.items() if v is not None}
-    had_lines = len(s.get("lines") or [])
-    updated, duplicate, conflicts = sheet_service.apply_extraction(
-        sheet_id, name=doc.name, sha256=doc.sha256, lines=lines, header=header)
-    if not updated:
-        raise HTTPException(404, "Sheet not found")
-    if duplicate:  # a second upload of the file finished first
-        return _already_read(updated, doc.name)
 
-    for c in conflicts:
-        parsed["problems"].append({
+    def _report(conflicts: List[Dict[str, Any]], other_lines: int) -> Dict[str, Any]:
+        # The post-extraction checklist: what the document gave and what needs a human.
+        problems = [*parsed["problems"], *({
             "field": c["field"], "status": "review", "severity": "warn",
             "label": f"This document disagrees on {c['field'].replace('_', ' ')}",
             "detail": f"The job had “{c['current']}”; the document says “{c['document']}”. "
-                      + ("The entered value was kept." if c["kept"] else "The document's value is now used."),
-        })
-    if had_lines and lines:
-        parsed["problems"].append({
-            "field": "lines", "status": "review", "severity": "warn",
-            "label": f"{len(lines)} line{'' if len(lines) == 1 else 's'} added to the {had_lines} already on the job",
-            "detail": "Check the same goods aren't listed twice, for example from an invoice and its packing list.",
-        })
+                      + ("The job's value was kept." if c["kept"] else "The document's value is now used."),
+        } for c in conflicts)]
+        if other_lines and lines:
+            problems.append({
+                "field": "lines", "status": "review", "severity": "warn",
+                "label": f"{len(lines)} line{'' if len(lines) == 1 else 's'} added to the {other_lines} already on the job",
+                "detail": "Check the same goods aren't listed twice, for example from an invoice and its packing list.",
+            })
+        return checklist_service.build_extraction_report({**parsed, "problems": problems})
 
-    # Build the post-extraction checklist from the raw parsed object (which
-    # carries confidence, the model's notes, and which fields came back null)
-    # so the UI can show "what we extracted vs. what needs a human".
-    return {"sheet": updated, "report": checklist_service.build_extraction_report(parsed)}
+    updated, standing = sheet_service.apply_extraction(
+        sheet_id, name=doc.name, sha256=doc.sha256, lines=lines, header=header, report=_report)
+    if not updated:
+        raise HTTPException(404, "Sheet not found")
+    if standing:  # the earlier read of this file was kept
+        return _already_read(updated, standing)
+    report = next(d["report"] for d in updated["documents"] if d["sha256"] == doc.sha256)
+    return {"sheet": updated, "report": report}
 
 
-def _already_read(sheet: Dict[str, Any], name: str) -> Dict[str, Any]:
-    return {"sheet": sheet, "report": {
-        "items": [{"field": "extraction", "label": f"{name} is already on this job", "status": "review",
-                   "severity": "info", "detail": "Nothing was added. To read it again, delete its lines first."}],
-        "counts": {"critical": 0, "warn": 0, "ok": 0, "total": 1},
-        "ready": True, "status": "duplicate", "confidence": None,
-    }}
+def _already_read(sheet: Dict[str, Any], doc: Dict[str, Any]) -> Dict[str, Any]:
+    """The outcome stored with the document: a retry never looks better than the read did."""
+    report = doc["report"]
+    partial = report["status"] == "partial"
+    note = {"field": "document", "status": "review", "severity": "info",
+            "label": f"{doc['name']} is already on this job" + (", read in part" if partial else ""),
+            "detail": "Nothing was added. "
+                      + ("Reading it again found no more, or its lines have been changed by hand. Fix what is listed "
+                         "here, or delete" if partial else "To read it again, delete")
+                      + " its lines first" + (" and upload it again." if partial else ".")}
+    return {"sheet": sheet, "report": {**report, "items": [note, *report["items"]],
+                                       "status": "partial" if partial else "duplicate"}}
 
 
 @router.get("/{sheet_id}/presubmission")

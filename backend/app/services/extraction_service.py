@@ -25,6 +25,10 @@ _TEXT_FIELDS = (
 _COUNTRY_FIELDS = ("countryOfOrigin", "exportCountryCode", "countryOfExport")
 _NUMBER_FIELDS = ("freightCharges", "packageCount", "grossWeightKg", "netWeightKg")
 _CERTIFICATE_FIELDS = ("type", "number", "issueDate", "issuer", "country")
+# The reader is told to use `unreadable`, but may say it in a note instead.
+_UNREADABLE = re.compile(
+    r"unread|illegib|not (?:legible|readable)|blurr|cut off|truncat|missing pages?|pages? (?:\w+ ){0,3}missing"
+    r"|can ?not (?:be )?read|could not (?:be )?read|(?:can|could)n['’]t (?:be )?read|too (?:faint|dark)", re.I)
 _AMOUNT = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
@@ -151,6 +155,11 @@ def clean_extraction(raw: Dict[str, Any]) -> Dict[str, Any]:
     ] if isinstance(certs, list) else []
     notes = raw.get("notes")
     out["notes"] = [t for t in map(_text, notes[:30]) if t] if isinstance(notes, list) else []
+    # A page nobody could read may hold lines, so the read is not complete.
+    unread = raw.get("unreadable")
+    unread = [t for t in map(_text, unread[:30]) if t] if isinstance(unread, list) else []
+    for t in [*unread, *(n for n in out["notes"] if _UNREADABLE.search(n))]:
+        problem("unreadable", "Part of the document could not be read", t, "critical")
     confidence = parse_amount(raw.get("confidence"))
     out["confidence"] = min(1.0, max(0.0, confidence)) if confidence is not None else None
     out["problems"] = problems

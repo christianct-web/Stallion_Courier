@@ -12,13 +12,14 @@ import os
 import re
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import anthropic
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Header, HTTPException, UploadFile, File, Form
 
 from sqlalchemy.exc import IntegrityError
 
+from ..auth import current_user
 from ..repository import declarations_repo
 from ..services.checklist_service import build_extraction_report
 from ..services.extraction_service import ExtractionFailed, clean_extraction, found_anything
@@ -118,6 +119,7 @@ Return ONLY a valid JSON object with these fields (use null for fields not found
     }
   ],
   "confidence": number — between 0.0 and 1.0,
+  "unreadable": ["array of strings — each page or part of a document that is missing, cut off or can't be read, e.g. 'Page 2'. Empty if everything was readable"],
   "notes": ["array of strings — flag any fields that are missing, ambiguous, or need broker attention"]
 }
 
@@ -652,14 +654,19 @@ async def run_extraction(docs: List[Document], ai=_extract_with_claude, scan=_fa
     return ex
 
 
-def _upload_id(docs: List[Document]) -> str:
-    """Same files, same id: a retry finds the first result instead of adding a second."""
-    digest = hashlib.sha256("".join(sorted(d.sha256 for d in docs)).encode()).hexdigest()
-    return f"EXT-{digest[:12].upper()}"
+def _upload_id(key: Optional[str], index: int, docs: List[Document]) -> str:
+    """A retry carries the key of the first attempt and finds its result. Without
+    a key every upload is its own: two shipments can have identical paperwork."""
+    if not key:
+        return f"EXT-{uuid.uuid4().hex[:12].upper()}"
+    user = current_user()
+    parts = [user.username if user else "", key, str(index), *(d.sha256 for d in docs)]
+    return f"EXT-{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12].upper()}"
 
 
 @router.post("/extract/documents")
-async def extract_documents(files: list[UploadFile] = File(...), mode: str = Form("batch")):
+async def extract_documents(files: list[UploadFile] = File(...), mode: str = Form("batch"),
+                            idempotency_key: Optional[str] = Header(None)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded")
 
@@ -669,8 +676,8 @@ async def extract_documents(files: list[UploadFile] = File(...), mode: str = For
 
     # Read everything before saving anything: one bad file must not leave half a batch.
     pending: List[Dict[str, Any]] = []
-    for group in groups:
-        dec_id = _upload_id(group)
+    for index, group in enumerate(groups):
+        dec_id = _upload_id(idempotency_key, index, group)
         existing = declarations_repo.get(dec_id)
         if existing is not None:
             pending.append(existing)
@@ -690,7 +697,7 @@ async def extract_documents(files: list[UploadFile] = File(...), mode: str = For
             if declarations_repo.get(record["id"]) is None:
                 declarations_repo.insert(record)
         except IntegrityError:
-            pass  # a simultaneous upload of the same files saved it first
+            pass  # a simultaneous retry of this upload saved it first
         declarations_payload.append(declarations_repo.get(record["id"]) or record)
 
     return {
