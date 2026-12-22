@@ -6,14 +6,14 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from ..services.pack_service import generate_pack, resolve_generated_file
 from ..services.costing_service import generate_costing_pdf
-from ..services.invoice_service import generate_brokerage_invoice, invoice_breakdown
+from ..services.invoice_service import generate_brokerage_invoice, invoice_breakdown, usable_amount
 from ..auth import current_user
 from ..repository import declarations_repo
 from ..store import load_declarations
@@ -92,13 +92,33 @@ def costing_from_worksheet(req: Dict[str, Any]):
 
 # ─── Brokerage invoice generation ─────────────────────────────────────────────
 
+def _invoice_figures(decl: Dict[str, Any], clients: List[Dict[str, Any]], req: Dict[str, Any]):
+    """(client, breakdown) for this request. An unusable amount is refused with what to correct."""
+    client: Dict[str, Any] = {}
+    client_id = req.get("client_id", "")
+    if client_id:
+        client = next((c for c in clients if c.get("id") == client_id), {})
+    else:
+        code = (decl.get("header") or {}).get("consigneeCode", "")
+        if code:
+            client = next((c for c in clients if c.get("consigneeCode","").upper() == code.upper()), {})
+    try:
+        # Zero is a value: only an absent fee falls back to the client's usual one.
+        fee = usable_amount(req.get("brokerage_fee_ttd"), "brokerage fee")
+        if fee is None:
+            fee = usable_amount(client.get("defaultBrokerageFee"), "client's usual brokerage fee") or 0.0
+        return client, invoice_breakdown(decl, fee)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @router.get("/declarations/{declaration_id}/brokerage-invoice/breakdown")
-def brokerage_invoice_breakdown(declaration_id: str):
-    """The government charges the invoice would bill, for the preview."""
+def brokerage_invoice_breakdown(declaration_id: str, brokerage_fee_ttd: Optional[str] = None, client_id: str = ""):
+    """The figures the invoice would print, for the preview."""
     decl = declarations_repo.get(declaration_id)
     if not decl:
         raise HTTPException(status_code=404, detail="Declaration not found")
-    return invoice_breakdown(decl)
+    return _invoice_figures(decl, load_clients(), {"brokerage_fee_ttd": brokerage_fee_ttd, "client_id": client_id})[1]
 
 
 @router.post("/declarations/{declaration_id}/brokerage-invoice")
@@ -109,22 +129,13 @@ def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
     # Generated with the record locked: the other half of a double click waits,
     # then finds this invoice instead of making its own.
     def _add_invoice(decl: Dict[str, Any]) -> Dict[str, Any]:
-        client: Dict[str, Any] = {}
-        client_id = req.get("client_id", "")
-        if client_id:
-            client = next((c for c in clients if c.get("id") == client_id), {})
-        else:
-            code = (decl.get("header") or {}).get("consigneeCode", "")
-            if code:
-                client = next((c for c in clients if c.get("consigneeCode","").upper() == code.upper()), {})
-        # Zero is a value: only an absent fee falls back to the client's usual one.
-        fee = req.get("brokerage_fee_ttd")
-        brokerage_fee = float(client.get("defaultBrokerageFee") or 0) if fee in (None, "") else float(fee)
-
-        breakdown = invoice_breakdown(decl)
-        if breakdown["issues"] and req.get("acknowledged") != breakdown["check"]:
+        client, breakdown = _invoice_figures(decl, clients, req)
+        brokerage_fee = breakdown["brokerage_fee"]
+        # A confirmation of anything but these figures is refused, even when they need none.
+        acknowledged = req.get("acknowledged")
+        if (breakdown["issues"] or acknowledged) and acknowledged != breakdown["check"]:
             raise HTTPException(status_code=409, detail={
-                "message": "Check these figures before the invoice is issued. " + " ".join(breakdown["issues"]),
+                "message": " ".join(["Check these figures before the invoice is issued.", *breakdown["issues"]]),
                 "breakdown": breakdown})
 
         key = _fingerprint(decl.get("header"), decl.get("worksheet"), decl.get("items"), decl.get("receipt_number"),
@@ -147,7 +158,8 @@ def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
                    "generatedAt": datetime.utcnow().isoformat() + "Z", "key": key, "at": now}
         if breakdown["issues"]:
             user = current_user()
-            inv_rec["acknowledged"] = {"by": user.name if user else "", "at": now, "issues": breakdown["issues"]}
+            inv_rec["acknowledged"] = {"user_id": user.username if user else "", "by": user.name if user else "",
+                                       "at": now, "figures": breakdown}
         return {**decl, "brokerage_invoices": [*invoices, inv_rec]}
 
     if declarations_repo.update(declaration_id, _add_invoice) is None:
