@@ -215,11 +215,11 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
         {rejected && (
           <div role="alert" style={{
             fontFamily: "'Fraunces', serif", fontSize: 13, color: C.ink, marginTop: 14, padding: "10px 12px",
-            maxHeight: 260, overflowY: "auto", overflowWrap: "anywhere",
+            overflowWrap: "anywhere",
             background: C.amberLight, border: `1px solid ${C.amber}`, borderRadius: 4,
           }}>
             {rejected.message}
-            <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+            <ul tabIndex={0} aria-label="Rows that can't be imported" style={{ margin: "8px 0 0", paddingLeft: 18, maxHeight: 220, overflowY: "auto" }}>
               {rejected.rows.map(r => <li key={r.row}>Row {r.row} {r.reason}: {r.text}</li>)}
               {rejected.warnings.map(w => <li key={w}>{w}</li>)}
             </ul>

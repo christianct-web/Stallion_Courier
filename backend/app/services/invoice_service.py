@@ -97,7 +97,7 @@ def invoice_breakdown(declaration: Dict[str, Any], brokerage_fee: float = 0.0) -
         issues.append(f"No CIF value is saved. {_fmt(cif)} was worked out from the goods value, charges and exchange rate shown.")
     elif abs(cif - worked_out) > _CENTS:
         issues.append(f"The saved CIF value is {_fmt(cif)}, but the goods value, charges and exchange rate shown "
-                      f"work out to {_fmt(worked_out)}. The saved value is billed.")
+                      f"work out to {_fmt(worked_out)}. The saved value is shown.")
     if abs(cif - worked_out) <= _CENTS:
         valuation.append((f"CIF Value ({currency} × {rate:.5f})", calc["cif_f"]))
 
