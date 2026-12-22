@@ -19,6 +19,8 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List
 
+from . import courier_rules
+
 logger = logging.getLogger("stallion.tariff")
 
 # B0: repointed to the current CET-2024 tariff (5,810 codes), the same DB the
@@ -251,6 +253,31 @@ def search_local(query: str, limit: int = 5) -> List[Dict[str, Any]]:
     ranked = [e for _, e in scored[: max(limit * 3, limit)]]
     ranked = _domain_rerank(ranked, query)
     return ranked[:limit]
+
+
+def check_rate(hs_code: Any, duty_pct: float) -> Dict[str, Any]:
+    """Compare a line's duty rate with the local tariff (broker entries first).
+
+    status: "none" (no usable code) | "unknown" (code not in the tariff) |
+    "unconfirmed" (the tariff's own entry is marked for review) |
+    "mismatch" | "match". Never changes the rate: that is the broker's call.
+
+    Only duty is compared. The table carries 12.5% VAT and 0% surcharge on every
+    code, so it can't tell a right VAT or surcharge from a wrong one.
+    """
+    digits = re.sub(r"\D", "", str(hs_code or ""))[:8]
+    if len(digits) < 8:
+        return {"status": "none", "tariff_pct": None, "source": ""}
+    entry = courier_rules.lookup_thn(digits)
+    if entry is None:
+        return {"status": "unknown", "tariff_pct": None, "source": ""}
+    pct = 0.0 if entry.get("isExempt") else float(entry.get("dutyPct") or 0)
+    source = "your own tariff entry" if entry.get("is_override") else "CET 2024 tariff table"
+    if entry.get("needsReview"):
+        status = "unconfirmed"
+    else:
+        status = "match" if abs(pct - duty_pct) < 0.005 else "mismatch"
+    return {"status": status, "tariff_pct": pct, "source": source}
 
 
 def search_hybrid(

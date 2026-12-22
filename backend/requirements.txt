@@ -1,5 +1,8 @@
-fastapi>=0.110.0
-starlette<1.0.0
+# These three are pinned together: services/upload_guard.py extends Starlette's form
+# parser. Before changing one, run test_upload_temp_files_are_closed_on_every_way_out.
+fastapi==0.163.2
+starlette==0.52.1
+python-multipart==0.0.37
 sqlalchemy>=2.0.0
 # PostgreSQL driver for production (DATABASE_URL=postgresql+psycopg://...).
 # SQLite (the local/dev/CI default) needs no extra driver.
@@ -13,5 +16,4 @@ anthropic>=0.30.0
 pypdf>=4.0.0
 python-dotenv>=1.0.0
 openpyxl>=3.1.0
-python-multipart>=0.0.9
 jsonschema>=4.21

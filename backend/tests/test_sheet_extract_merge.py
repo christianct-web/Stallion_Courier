@@ -28,7 +28,7 @@ def _client(monkeypatch, parsed_docs):
 def _upload(client, sheet_id):
     return client.post(
         f"/sheets/{sheet_id}/extract",
-        files={"file": ("doc.pdf", b"%PDF-1.4", "application/pdf")},
+        files={"file": ("doc.txt", b"an invoice", "text/plain")},
     )
 
 
@@ -89,7 +89,7 @@ def test_extracted_header_fields_record_their_document(monkeypatch):
 
     src = out["field_sources"]
     assert src["invoice_no"]["source"] == "extracted"
-    assert src["invoice_no"]["doc"] == "doc.pdf"
+    assert src["invoice_no"]["doc"] == "doc.txt"
     assert src["consignee"]["source"] == "extracted"
     # The clerk's reference was not touched by the document.
     assert "reference" not in src
@@ -117,7 +117,7 @@ def test_line_fallbacks_are_not_marked_extracted(monkeypatch):
 
 def test_hand_edits_are_marked_manual_and_sources_are_server_owned(monkeypatch):
     sheet = sheet_service.create_sheet({})
-    sheet_service.add_line(sheet["id"], {})
+    [line] = sheet_service.add_line(sheet["id"], {})["lines"]
     client = _client(monkeypatch, [])
 
     r = client.patch(f"/sheets/{sheet['id']}", json={
@@ -126,7 +126,7 @@ def test_hand_edits_are_marked_manual_and_sources_are_server_owned(monkeypatch):
     out = r.json()
     assert out["field_sources"]["consignee_tin"]["source"] == "manual"
 
-    out = client.patch(f"/sheets/{sheet['id']}/lines/1", json={"hs_code": "32089000"}).json()
+    out = client.patch(f"/sheets/{sheet['id']}/lines/1?line_id={line['id']}", json={"hs_code": "32089000"}).json()
     assert out["lines"][0]["field_sources"]["hs_code"]["source"] == "manual"
 
 
@@ -142,7 +142,7 @@ def test_new_lines_have_no_cpc_or_origin_default():
 
 def test_presubmission_blocks_on_unchosen_cpc_and_origin(monkeypatch):
     sheet = sheet_service.create_sheet({})
-    sheet_service.add_line(sheet["id"], {"hs_code": "32089000"})
+    [line] = sheet_service.add_line(sheet["id"], {"hs_code": "32089000"})["lines"]
     client = _client(monkeypatch, [])
 
     report = client.get(f"/sheets/{sheet['id']}/presubmission").json()["report"]
@@ -150,7 +150,7 @@ def test_presubmission_blocks_on_unchosen_cpc_and_origin(monkeypatch):
     assert {"cpc", "country_of_origin"} <= blocking
     assert report["ready"] is False
 
-    client.patch(f"/sheets/{sheet['id']}/lines/1", json={"cpc": "4000", "country_of_origin": "US"})
+    client.patch(f"/sheets/{sheet['id']}/lines/1?line_id={line['id']}", json={"cpc": "4000", "country_of_origin": "US"})
     report = client.get(f"/sheets/{sheet['id']}/presubmission").json()["report"]
     blocking = {i["field"] for i in report["items"] if i["severity"] == "critical" and i["status"] != "ok"}
     assert not ({"cpc", "country_of_origin"} & blocking)

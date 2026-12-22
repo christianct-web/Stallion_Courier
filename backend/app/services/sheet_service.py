@@ -17,8 +17,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
+
 from ..store import DATA
-from . import concession_service
+from . import concession_service, tariff_service
 
 SHEETS_FILE = DATA / "declaration_sheets.json"
 
@@ -171,6 +174,7 @@ def recompute(sheet: Dict[str, Any]) -> Dict[str, Any]:
         # a line can be individually relieved, or the whole entry is relieved
         line_relief = relieved or bool(ln.get("relieved_override"))
         _compute_line(ln, exch, factor, relieved=line_relief)
+        ln["tariff_check"] = tariff_service.check_rate(ln.get("hs_code"), _f(ln.get("duty_pct")))
     lines = sheet.get("lines", [])
     cfu = _f(sheet.get("customs_user_fee"), 80.0)
     totals = {
@@ -344,6 +348,8 @@ def _blank_sheet() -> Dict[str, Any]:
         "cif_factor": 0.0,
         # provenance of header fields, same shape as a line's field_sources
         "field_sources": {},
+        # documents read into the job: {key, sha256, name, at, report}. Server-owned.
+        "documents": [],
         "lines": [],
         "totals": {},
         "broker_notes": "",
@@ -396,30 +402,53 @@ def get_sheet(sheet_id: str) -> Optional[Dict[str, Any]]:
     return _migrate_sheet(s) if s else None
 
 
+# Set only by this module: identity, computed values, and the review record.
+_SERVER_OWNED = frozenset({
+    "id", "lines", "totals", "cif_factor", "documents", "field_sources", "created_at", "updated_at",
+    "status", "status_history", "reviewed_at", "reviewed_by", "submitted_at", "receipt_number",
+})
+_LINE_SERVER_OWNED = frozenset({"id", "line_no", "field_sources", "tariff_check"})
+LOCKED_STATUSES = frozenset({"approved", "submitted", "receipted"})
+
+
+def assert_editable(sheet: Dict[str, Any]) -> None:
+    """Refuse to change or delete a job a broker has signed off."""
+    status = sheet.get("status")
+    if status in LOCKED_STATUSES:
+        how = " Send it back for correction first." if status == "approved" else ""
+        raise HTTPException(409, f"This job is {status}, so it can't be changed.{how}")
+
+
 def create_sheet(payload: Dict[str, Any] | None = None,
-                 source: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                 source: Optional[Dict[str, Any]] = None,
+                 sheet_id: Optional[str] = None) -> Dict[str, Any]:
     """Create a sheet. `source` is recorded as provenance for every header and
-    line value the caller supplied; defaults stay unattributed."""
+    line value the caller supplied; defaults stay unattributed. With a
+    `sheet_id` already in use, the existing sheet is returned (a retried create)."""
     from ..repository import sheets_repo
     record = _stamp(source)
     sheet = _blank_sheet()
     if payload:
         for k, v in payload.items():
-            if k in sheet and k not in ("id", "lines", "totals", "field_sources",
-                                        "created_at", "updated_at"):
+            if k in sheet and k not in _SERVER_OWNED:
                 sheet[k] = v
                 if record:
                     sheet["field_sources"][k] = record
         for ln in payload.get("lines", []):
             row = _blank_line()
-            given = {k: v for k, v in ln.items() if k in row and k not in ("field_sources", "id", "line_no")}
+            given = {k: v for k, v in ln.items() if k in row and k not in _LINE_SERVER_OWNED}
             row.update(given)
             if record:
                 row["field_sources"] = {k: record for k in given}
             sheet["lines"].append(row)
         _renumber(sheet["lines"])
     recompute(sheet)
-    sheets_repo.insert(sheet)
+    if sheet_id:
+        sheet["id"] = sheet_id
+    try:
+        sheets_repo.insert(sheet)
+    except IntegrityError:
+        return get_sheet(sheet["id"]) or sheet
     return sheet
 
 
@@ -438,22 +467,63 @@ def update_header(sheet_id: str, patch: Dict[str, Any],
     record = _stamp(source)
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
+        assert_editable(sheet)
         _migrate_sheet(sheet)
-        for k, v in patch.items():
-            if k in ("id", "lines", "totals", "created_at", "status",
-                     "status_history", "reviewed_at", "submitted_at", "field_sources"):
-                continue
-            # Deep-merge the concession block so partial updates don't wipe fields.
-            if k == "concession" and isinstance(v, dict):
-                sheet.setdefault("concession", {}).update(v)
-            elif k in sheet:
-                sheet[k] = v
-            else:
-                continue
-            if record:
-                sheet.setdefault("field_sources", {})[k] = record
-        recompute(sheet)
-        return sheet
+        _write_header(sheet, patch, record)
+        return recompute(sheet)
+
+    return sheets_repo.update(sheet_id, _mutate)
+
+
+def _write_header(sheet: Dict[str, Any], patch: Dict[str, Any], record: Optional[Dict[str, Any]]) -> None:
+    for k, v in patch.items():
+        if k in _SERVER_OWNED:
+            continue
+        # Deep-merge the concession block so partial updates don't wipe fields.
+        if k == "concession" and isinstance(v, dict):
+            sheet.setdefault("concession", {}).update(v)
+        elif k in sheet:
+            sheet[k] = v
+        else:
+            continue
+        if record:
+            sheet.setdefault("field_sources", {})[k] = record
+
+
+def read_with(sheet: Dict[str, Any], key: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The document an earlier attempt of this same upload already added."""
+    return next((d for d in sheet.get("documents") or [] if key and d["key"] == key), None)
+
+
+def apply_extraction(sheet_id: str, *, key: Optional[str], name: str, sha256: str, lines: List[Dict[str, Any]],
+                     header: Dict[str, Any], report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Write one document's lines, header fields and read report together, or not at all.
+    `lines` are {"values", "sources"} pairs."""
+    from ..repository import sheets_repo
+
+    def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
+        assert_editable(sheet)
+        _migrate_sheet(sheet)
+        if read_with(sheet, key):
+            return sheet
+        sheet["lines"] += [_new_line(ln["values"], ln["sources"]) for ln in lines]
+        _renumber(sheet["lines"])
+        patch = dict(header)
+        # The job reference is entered by the clerk when the job is opened; the
+        # invoice number only stands in for it when no reference was given.
+        if not (sheet.get("reference") or "").strip() and patch.get("invoice_no"):
+            patch["reference"] = patch["invoice_no"]
+        record = _stamp({"source": "extracted", "doc": name})
+        _write_header(sheet, patch, record)
+        if any(d["sha256"] == sha256 for d in sheet["documents"]):
+            report["items"].insert(0, {
+                "field": "document", "label": f"{name} was already on this job", "status": "review", "severity": "warn",
+                "detail": "Its lines were added again. Delete one set if you didn't mean to add it twice.",
+            })
+            report["counts"]["warn"] += 1
+            report["counts"]["total"] += 1
+        sheet["documents"].append({"key": key, "sha256": sha256, "name": name, "at": record["at"], "report": report})
+        return recompute(sheet)
 
     return sheets_repo.update(sheet_id, _mutate)
 
@@ -497,20 +567,24 @@ def set_status(sheet_id: str, new_status: str, *, actor: str = "broker",
     return sheets_repo.update(sheet_id, _mutate)
 
 
+def _new_line(payload: Optional[Dict[str, Any]],
+              sources: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Any]:
+    now = _utcnow()
+    row = _blank_line()
+    row.update({k: v for k, v in (payload or {}).items() if k in row and k not in _LINE_SERVER_OWNED})
+    row["field_sources"] = {k: {**v, "at": now} for k, v in (sources or {}).items() if k in row}
+    return row
+
+
 def add_line(sheet_id: str, payload: Dict[str, Any] | None = None,
              sources: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
     """Append a line. `sources` maps field -> provenance for the fields the
     caller can vouch for (extraction passes only what the document carried)."""
     from ..repository import sheets_repo
-    now = _utcnow()
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
-        row = _blank_line()
-        if payload:
-            row.update({k: v for k, v in payload.items() if k in row and k != "field_sources"})
-        if sources:
-            row["field_sources"] = {k: {**v, "at": now} for k, v in sources.items() if k in row}
-        sheet["lines"].append(row)
+        assert_editable(sheet)
+        sheet["lines"].append(_new_line(payload, sources))
         _renumber(sheet["lines"])
         recompute(sheet)
         return sheet
@@ -518,7 +592,8 @@ def add_line(sheet_id: str, payload: Dict[str, Any] | None = None,
     return sheets_repo.update(sheet_id, _mutate)
 
 
-def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
+# Lines are changed by id only: numbers shift when a line is deleted.
+def update_line(sheet_id: str, line_id: str, patch: Dict[str, Any],
                 source: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     from ..repository import sheets_repo
     record = _stamp(source)
@@ -527,11 +602,12 @@ def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
         pass
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
-        line = next((l for l in sheet["lines"] if l["line_no"] == line_no), None)
+        assert_editable(sheet)
+        line = next((l for l in sheet["lines"] if l["id"] == line_id), None)
         if not line:
             raise _NoLine
         for k, v in patch.items():
-            if k in line and k not in ("id", "line_no", "field_sources"):
+            if k in line and k not in _LINE_SERVER_OWNED:
                 line[k] = v
                 if record:
                     line.setdefault("field_sources", {})[k] = record
@@ -544,11 +620,12 @@ def update_line(sheet_id: str, line_no: int, patch: Dict[str, Any],
         return None
 
 
-def delete_line(sheet_id: str, line_no: int) -> Optional[Dict[str, Any]]:
+def delete_line(sheet_id: str, line_id: str) -> Optional[Dict[str, Any]]:
     from ..repository import sheets_repo
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
-        sheet["lines"] = [l for l in sheet["lines"] if l["line_no"] != line_no]
+        assert_editable(sheet)
+        sheet["lines"] = [l for l in sheet["lines"] if l["id"] != line_id]
         _renumber(sheet["lines"])
         recompute(sheet)
         return sheet
@@ -558,7 +635,7 @@ def delete_line(sheet_id: str, line_no: int) -> Optional[Dict[str, Any]]:
 
 def delete_sheet(sheet_id: str) -> bool:
     from ..repository import sheets_repo
-    return sheets_repo.delete(sheet_id)
+    return sheets_repo.delete(sheet_id, check=assert_editable)
 
 
 # ── adapters to existing generators ──────────────────────────────────────────
@@ -688,6 +765,24 @@ def missing_line_codes(sheet: Dict[str, Any]) -> List[str]:
     return out
 
 
+def tariff_flags(sheet: Dict[str, Any]) -> List[tuple[Any, str]]:
+    """(line number, message) for lines whose duty rate the local tariff doesn't back up."""
+    out: List[tuple[Any, str]] = []
+    if rollup_active(sheet):  # 9898 entries don't use the line's own code
+        return out
+    for ln in sheet.get("lines", []):
+        chk, code = tariff_service.check_rate(ln.get("hs_code"), _f(ln.get("duty_pct"))), ln.get("hs_code")
+        if chk["status"] in ("none", "match"):
+            continue
+        why = {
+            "unknown": f"HS code {code} is not in the local tariff, so its rate can't be checked",
+            "unconfirmed": f"the tariff's own entry for {code} ({chk['tariff_pct'] or 0:g}%) is not confirmed",
+            "mismatch": f"{chk['source']} has {chk['tariff_pct'] or 0:g}% for {code}",
+        }[chk["status"]]
+        out.append((ln.get("line_no"), f"Line {ln.get('line_no')}: duty is {_f(ln.get('duty_pct')):g}%; {why}."))
+    return out
+
+
 def preflight_warnings(sheet: Dict[str, Any]) -> List[str]:
     """
     Soft checks run before XML export. These do NOT block generation (the schema
@@ -743,6 +838,7 @@ def preflight_warnings(sheet: Dict[str, Any]) -> List[str]:
             w.append(f"Line {ln.get('line_no')}: gross weight is 0 kg.")
         if _f(ln.get("net_kg")) <= 0:
             w.append(f"Line {ln.get('line_no')}: net weight is 0 kg.")
+    w.extend(message for _, message in tariff_flags(sheet))
     return w
 
 

@@ -22,6 +22,7 @@ A `CourierLine` is one line item with:
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -141,9 +142,14 @@ def _recompute_all_lines(manifest: Dict[str, Any]) -> Dict[str, Any]:
 # ── Manifest CRUD ────────────────────────────────────────────────────────────
 
 
-def create_manifest(payload: Dict[str, Any]) -> Dict[str, Any]:
+class ManifestExists(ValueError):
+    """A manifest with this number is already stored."""
+
+
+def create_manifest(payload: Dict[str, Any], lines: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """
-    Create a new courier manifest.
+    Create a new courier manifest, with any `lines` (add_line payloads, THN
+    suggested where blank) in the same write: all of it is stored, or none.
 
     Required: manifest_no, arrival_date, exch_rate
     Optional: cargo_reporter (default "TTPOST"), notes
@@ -181,9 +187,11 @@ def create_manifest(payload: Dict[str, Any]) -> Dict[str, Any]:
         "updated_at": _utcnow(),
     }
 
-    if any(m.get("manifest_no") == manifest_no for m in load_manifests()):
-        raise ValueError(f"Manifest with manifest_no '{manifest_no}' already exists")
-    manifests_repo.insert(manifest)
+    manifest["lines"] = _renumber_lines([_new_line(_with_auto_thn(p)) for p in lines or []])
+    _recompute_all_lines(manifest)
+    json.dumps(manifest, allow_nan=False)  # NaN can be stored but never read back: refuse it here
+    if not manifests_repo.insert_unique(manifest, "manifest_no"):
+        raise ManifestExists(f"Manifest with manifest_no '{manifest_no}' already exists")
     return manifest
 
 
@@ -243,6 +251,33 @@ def delete_manifest(manifest_id: str) -> bool:
 # ── Line CRUD ────────────────────────────────────────────────────────────────
 
 
+def _new_line(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": _new_id(),
+        "line_no": 0,
+        "hawb": (payload.get("hawb") or "").strip(),
+        "shipper": (payload.get("shipper") or "").strip(),
+        "importer": (payload.get("importer") or "").strip(),
+        "description": (payload.get("description") or "").strip(),
+        "packages": int(_ensure_float(payload.get("packages"), default=1)),
+        "weight_kg": _ensure_float(payload.get("weight_kg")),
+        "thn": (payload.get("thn") or "").strip().replace(".", ""),
+        "cost_usd": _ensure_float(payload.get("cost_usd")),
+        "freight_usd": _ensure_float(payload.get("freight_usd")),
+        "duty_rate_override": payload.get("duty_rate_override"),
+        "exemption_override": payload.get("exemption_override"),
+        # Auto-classification metadata. Persisted so the UI can show
+        # confidence color and alternatives after page reload.
+        "thn_suggestions": payload.get("thn_suggestions") or payload.get("_thn_suggestions") or [],
+        "thn_confidence": payload.get("thn_confidence"),
+        "thn_match_source": payload.get("thn_match_source") or payload.get("_thn_match_source") or "",
+        # True when auto-classification deliberately withheld a quarantined
+        # THN (unconfirmed OCR rate) — distinguishes "blocked pending broker
+        # review" from "no match found" for API/UI clients.
+        "thn_needs_review": bool(payload.get("thn_needs_review")),
+    }
+
+
 def add_line(manifest_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     Add a new line to a manifest.
@@ -255,31 +290,8 @@ def add_line(manifest_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, An
     created: Dict[str, Any] = {}
 
     def _mutate(manifest: Dict[str, Any]) -> Dict[str, Any]:
-        line = {
-            "id": _new_id(),
-            "line_no": len(manifest["lines"]) + 1,
-            "hawb": (payload.get("hawb") or "").strip(),
-            "shipper": (payload.get("shipper") or "").strip(),
-            "importer": (payload.get("importer") or "").strip(),
-            "description": (payload.get("description") or "").strip(),
-            "packages": int(_ensure_float(payload.get("packages"), default=1)),
-            "weight_kg": _ensure_float(payload.get("weight_kg")),
-            "thn": (payload.get("thn") or "").strip().replace(".", ""),
-            "cost_usd": _ensure_float(payload.get("cost_usd")),
-            "freight_usd": _ensure_float(payload.get("freight_usd")),
-            "duty_rate_override": payload.get("duty_rate_override"),
-            "exemption_override": payload.get("exemption_override"),
-            # Auto-classification metadata. Persisted so the UI can show
-            # confidence color and alternatives after page reload.
-            "thn_suggestions": payload.get("thn_suggestions") or payload.get("_thn_suggestions") or [],
-            "thn_confidence": payload.get("thn_confidence"),
-            "thn_match_source": payload.get("thn_match_source") or payload.get("_thn_match_source") or "",
-            # True when auto-classification deliberately withheld a quarantined
-            # THN (unconfirmed OCR rate) — distinguishes "blocked pending broker
-            # review" from "no match found" for API/UI clients.
-            "thn_needs_review": bool(payload.get("thn_needs_review")),
-        }
-
+        line = _new_line(payload)
+        line["line_no"] = len(manifest["lines"]) + 1
         _compute_line(line, _ensure_float(manifest.get("exch_rate")))
         manifest["lines"].append(line)
         manifest["totals"] = courier_duty.calculate_manifest_totals(manifest["lines"])
@@ -291,8 +303,9 @@ def add_line(manifest_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, An
     return created["line"] if updated is not None else None
 
 
-def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Update a line by line_no. Recomputes its taxes."""
+# Lines are changed by id only: numbers shift when a line is deleted.
+def update_line(manifest_id: str, line_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Update a line. Recomputes its taxes."""
     allowed = {
         "hawb", "shipper", "importer", "description", "packages", "weight_kg",
         "thn", "cost_usd", "freight_usd",
@@ -301,7 +314,7 @@ def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any]) -> Option
     result: Dict[str, Any] = {}
 
     def _mutate(manifest: Dict[str, Any]) -> Dict[str, Any]:
-        line = next((l for l in manifest["lines"] if l.get("line_no") == line_no), None)
+        line = next((l for l in manifest["lines"] if l.get("id") == line_id), None)
         if line is None:
             raise _LineNotFound
         thn_manually_set = False
@@ -341,9 +354,9 @@ def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any]) -> Option
     return result["line"] if updated is not None else None
 
 
-def delete_line(manifest_id: str, line_no: int) -> bool:
+def delete_line(manifest_id: str, line_id: str) -> bool:
     def _mutate(manifest: Dict[str, Any]) -> Dict[str, Any]:
-        new_lines = [l for l in manifest["lines"] if l.get("line_no") != line_no]
+        new_lines = [l for l in manifest["lines"] if l.get("id") != line_id]
         if len(new_lines) == len(manifest["lines"]):
             raise _LineNotFound
         _renumber_lines(new_lines)
@@ -373,6 +386,10 @@ def add_line_with_auto_thn(manifest_id: str, payload: Dict[str, Any]) -> Optiona
     rate), that rate is propagated to the line as `duty_rate_override` so
     the duty engine uses it for calculation.
     """
+    return add_line(manifest_id, _with_auto_thn(payload))
+
+
+def _with_auto_thn(payload: Dict[str, Any]) -> Dict[str, Any]:
     description = (payload.get("description") or "").strip()
     if description and not (payload.get("thn") or "").strip():
         match = courier_matcher.suggest_thns(description, limit=5)
@@ -412,8 +429,7 @@ def add_line_with_auto_thn(manifest_id: str, payload: Dict[str, Any]) -> Optiona
             if best.get("exemption_intent"):
                 payload["exemption_override"] = best["exemption_intent"]
 
-    line = add_line(manifest_id, payload)
-    return line
+    return payload
 
 
 # ── Officer examination ──────────────────────────────────────────────────────
