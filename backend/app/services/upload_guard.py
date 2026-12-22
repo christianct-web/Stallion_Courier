@@ -20,6 +20,9 @@ from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from starlette import requests
+from starlette.datastructures import UploadFile as FormFile
+from starlette.formparsers import MultiPartParser
 
 MB = 1024 * 1024
 MAX_FILE_BYTES = 15 * MB
@@ -83,6 +86,25 @@ class RequestSizeLimit:
             return message
 
         await self.app(scope, counted, send)
+
+
+class _ClosingMultiPartParser(MultiPartParser):
+    """Starlette closes its temp files only on its own MultiPartException. A body that is
+    too big, malformed, cut short or abandoned by the client left them open."""
+
+    async def parse(self):
+        kept: set = set()
+        try:
+            form = await super().parse()
+            kept = {id(v.file) for _, v in form.multi_items() if isinstance(v, FormFile)}
+            return form
+        finally:
+            for f in self._files_to_close_on_error:
+                if id(f) not in kept:
+                    f.close()
+
+
+requests.MultiPartParser = _ClosingMultiPartParser
 
 
 @dataclass(frozen=True)
