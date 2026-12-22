@@ -482,7 +482,11 @@ def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str
 
     items, charges = _build_items_from_extraction(ex)
     report = build_extraction_report(ex)
-    extraction = {"status": report["status"], "failure": ex.get("readFailure"), "problems": ex.get("problems") or []}
+    extraction = {"status": report["status"], "failure": ex.get("readFailure"), "problems": [*(ex.get("problems") or [])]}
+    if not ex.get("currency"):
+        extraction["problems"].append({
+            "field": "currency", "label": "No currency was found", "status": "review", "severity": "critical",
+            "detail": "USD was entered. Check it against the document before using any amount."})
 
     # If invoice total appears to include extracted freight/insurance/fees,
     # derive goods/FOB by removing those charge lines to avoid double counting.
@@ -654,13 +658,13 @@ async def run_extraction(docs: List[Document], ai=_extract_with_claude, scan=_fa
     return ex
 
 
-def _upload_id(key: Optional[str], index: int, docs: List[Document]) -> str:
+def _upload_id(key: Optional[str], index: int, docs: List[Document], mode: str) -> str:
     """A retry carries the key of the first attempt and finds its result. Without
     a key every upload is its own: two shipments can have identical paperwork."""
     if not key:
         return f"EXT-{uuid.uuid4().hex[:12].upper()}"
     user = current_user()
-    parts = [user.username if user else "", key, str(index), *(d.sha256 for d in docs)]
+    parts = [user.username if user else "", key, mode, str(index), *(d.sha256 for d in docs)]
     return f"EXT-{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12].upper()}"
 
 
@@ -677,7 +681,7 @@ async def extract_documents(files: list[UploadFile] = File(...), mode: str = For
     # Read everything before saving anything: one bad file must not leave half a batch.
     pending: List[Dict[str, Any]] = []
     for index, group in enumerate(groups):
-        dec_id = _upload_id(idempotency_key, index, group)
+        dec_id = _upload_id(idempotency_key, index, group, mode)
         existing = declarations_repo.get(dec_id)
         if existing is not None:
             pending.append(existing)

@@ -126,6 +126,9 @@ def clean_extraction(raw: Dict[str, Any]) -> Dict[str, Any]:
             if total is None:
                 problem("exworks_usd", f"Document line {i} has no value",
                         "No line total was found, so the value was left at 0. Enter it from the invoice.", "critical")
+            else:
+                problem("exworks_usd", f"Document line {i} has no total",
+                        f"{qty:g} × {unit:,.2f} = {total:,.2f} was used. Check it against the invoice.")
         elif worked is not None and abs(worked - total) > max(0.05, abs(total) * 0.01):
             problem("exworks_usd", f"Document line {i} doesn't multiply out",
                     f"{qty:g} × {unit:,.2f} is {worked:,.2f}, but the line total reads {total:,.2f}. "

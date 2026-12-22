@@ -381,6 +381,12 @@ def _migrate_sheet(sheet: Dict[str, Any]) -> Dict[str, Any]:
         for k, v in blank_line.items():
             if k not in ln:
                 ln[k] = v
+    for doc in sheet["documents"]:
+        doc.setdefault("report", {
+            "status": "unknown", "ready": False, "confidence": None,
+            "counts": {"critical": 1, "warn": 0, "ok": 0, "total": 1},
+            "items": [{"field": "document", "label": f"How well {doc['name']} was read is not known", "status": "review",
+                       "severity": "critical", "detail": "Check its lines and header fields against the document."}]})
     return sheet
 
 
@@ -551,7 +557,7 @@ def can_read_again(sheet: Dict[str, Any], doc: Dict[str, Any]) -> bool:
     own = [l for l in sheet["lines"] if l["id"] in doc["line_ids"]]
     touched = len(own) < len(doc["line_ids"]) or any(
         src.get("source") == "manual" for l in own for src in (l.get("field_sources") or {}).values())
-    return doc["report"]["status"] == "partial" and not touched
+    return doc["report"]["status"] in ("partial", "unknown") and not touched
 
 
 def _no_worse(new: Dict[str, Any], new_lines: int, old: Dict[str, Any]) -> bool:
@@ -567,17 +573,20 @@ _MONEY_FIELDS = ("currency", "exchange_rate", "freight_usd", "insurance_usd", "o
 
 
 def apply_extraction(sheet_id: str, *, name: str, sha256: str, lines: List[Dict[str, Any]],
-                     header: Dict[str, Any], report: Callable[[List[Dict[str, Any]], int], Dict[str, Any]]):
+                     header: Dict[str, Any], report: Callable[[List[Dict[str, Any]], int], Dict[str, Any]],
+                     chosen_by: Optional[Dict[str, Any]] = None):
     """Write one document's lines and header fields in a single transaction.
 
     `lines` are {"values", "found"} pairs; only `found` fields are attributed to
     the document. `report(conflicts, other_lines)` builds the outcome, which is
     stored with the document. Returns (sheet, standing): `standing` is the
     earlier read of the same file when that one was kept and nothing was written.
-    A value a person entered is kept, and a document in another currency is refused.
+    A value a person entered is kept. Amounts in another currency, or in one
+    nobody has named, are refused. `chosen_by` says who named it when the
+    document didn't.
     """
     from ..repository import sheets_repo
-    doc = {"source": "extracted", "doc": name}
+    doc = {"source": "extracted", "doc": name, "sha256": sha256}
     result: Dict[str, Any] = {"standing": None}
 
     def _mutate(sheet: Dict[str, Any]) -> Dict[str, Any]:
@@ -593,12 +602,16 @@ def apply_extraction(sheet_id: str, *, name: str, sha256: str, lines: List[Dict[
 
         def own(k: str) -> bool:  # set by the read now being replaced
             src = sources.get(k) or {}
-            return bool(earlier) and src.get("source") == "extracted" and src.get("doc") == name
+            return src.get("sha256") == sha256
 
         fields, conflicts = dict(header), []
         new_cur, cur = str(header.get("currency") or "").upper(), str(sheet.get("currency") or "").upper()
+        # Zero is zero in any currency.
+        has_money = bool(_f(header.get("freight_usd")) or any(_f(ln["values"].get("exworks_usd")) for ln in lines))
+        if has_money and not new_cur:
+            raise HTTPException(409, {"needs_currency": True, "message": (
+                f"{name} has amounts, but no currency could be read. Nothing was added. Choose its currency to add it.")})
         if new_cur and cur and new_cur != cur:
-            has_money = header.get("freight_usd") is not None or any("exworks_usd" in ln["found"] for ln in lines)
             chosen = any(k in sources and not own(k) for k in _MONEY_FIELDS) or any(_f(l.get("exworks_usd")) for l in others)
             if chosen and has_money:
                 raise HTTPException(409, (
@@ -616,12 +629,14 @@ def apply_extraction(sheet_id: str, *, name: str, sha256: str, lines: List[Dict[
         for k, v in fields.items():
             current, src = sheet.get(k), sources.get(k) or {}
             manual = src.get("source") == "manual"
+            # A reread only corrects what the same file gave before.
+            keep = manual or bool(earlier and src and not own(k))
             if src and not own(k) and current not in (None, "") and str(current) != str(v):
-                conflicts.append({"field": k, "current": current, "document": v, "kept": manual})
-            if manual and current not in (None, ""):
+                conflicts.append({"field": k, "current": current, "document": v, "kept": keep})
+            if keep and current not in (None, ""):
                 continue  # even when they agree, it stays the person's value
             sheet[k] = v
-            sources[k] = record
+            sources[k] = _stamp(chosen_by) if k == "currency" and chosen_by else record
         # The invoice number only stands in for a job reference nobody gave.
         if not str(sheet.get("reference") or "").strip() and header.get("invoice_no"):
             sheet["reference"] = header["invoice_no"]

@@ -23,9 +23,10 @@ Endpoints:
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Header, HTTPException, Request, UploadFile, File
+from fastapi import APIRouter, Header, HTTPException, Request, UploadFile, File, Form
 from fastapi.responses import Response
 
 from ..services import sheet_service
@@ -175,7 +176,12 @@ def classify(sheet_id: str, req: Dict[str, Any]):
 
 
 @router.post("/{sheet_id}/extract")
-async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
+async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...), currency: str = Form("")):
+    """Read a document into the job. `currency` is a person's answer when the
+    document has amounts but no currency; it never overrules the document."""
+    chosen = currency.strip().upper()
+    if chosen and not re.fullmatch(r"[A-Z]{3}", chosen):
+        raise HTTPException(422, "Give the currency as three letters, such as USD.")
     s = sheet_service.get_sheet(sheet_id)
     if not s:
         raise HTTPException(404, "Sheet not found")
@@ -188,6 +194,11 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
 
     # Looked up here, not bound at import, so tests can stand in for the AI.
     parsed = await run_extraction([doc], ai=_extract_with_claude, scan=_fallback_extract)
+    if chosen and parsed["currency"] not in (None, chosen):
+        raise HTTPException(409, f"{doc.name} says its amounts are in {parsed['currency']}, not {chosen}. Nothing was "
+                                 "added. Upload it again without choosing a currency.")
+    chosen_by = _manual() if chosen and not parsed["currency"] else None
+    parsed["currency"] = parsed["currency"] or chosen or None
 
     def _line(values: Dict[str, Any]) -> Dict[str, Any]:
         # Only what the document carried is attributed to it; the rest are blanks.
@@ -261,7 +272,8 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
         return checklist_service.build_extraction_report({**parsed, "problems": problems})
 
     updated, standing = sheet_service.apply_extraction(
-        sheet_id, name=doc.name, sha256=doc.sha256, lines=lines, header=header, report=_report)
+        sheet_id, name=doc.name, sha256=doc.sha256, lines=lines, header=header, report=_report,
+        chosen_by=chosen_by)
     if not updated:
         raise HTTPException(404, "Sheet not found")
     if standing:  # the earlier read of this file was kept
@@ -273,7 +285,7 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
 def _already_read(sheet: Dict[str, Any], doc: Dict[str, Any]) -> Dict[str, Any]:
     """The outcome stored with the document: a retry never looks better than the read did."""
     report = doc["report"]
-    partial = report["status"] == "partial"
+    partial = report["status"] != "complete"
     note = {"field": "document", "status": "review", "severity": "info",
             "label": f"{doc['name']} is already on this job" + (", read in part" if partial else ""),
             "detail": "Nothing was added. "
