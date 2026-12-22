@@ -12,11 +12,14 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 
 MB = 1024 * 1024
 MAX_FILE_BYTES = 15 * MB
@@ -27,9 +30,15 @@ MAX_IMAGE_SIDE = 2000          # the model scales larger images down anyway
 MAX_TEXT_CHARS = 200_000
 MAX_XLSX_XML_BYTES = 10 * MB   # openpyxl needs roughly 50x this in memory
 PDF_PROBE_SECONDS = 25
-# Whole request, all files plus form overhead. Checked before the body is read.
+# Whole request, all files plus form overhead. Counted as it arrives, before it is parsed.
 # base64 adds a third, and the Claude API takes at most 32 MB per request.
 MAX_REQUEST_BYTES = 22 * MB
+
+DECODE_WAIT_SECONDS = 30
+# A photo or a workbook can take hundreds of MB while it is open, a PDF probe a whole core.
+# shortcut: counted per process, move to a job queue if the API runs several workers.
+_DECODE_SLOT = threading.BoundedSemaphore(1)
+_PDF_SLOTS = threading.BoundedSemaphore(2)
 
 _PROBE = Path(__file__).with_name("pdf_probe.py")
 
@@ -37,6 +46,43 @@ _PROBE = Path(__file__).with_name("pdf_probe.py")
 class UploadRejected(HTTPException):
     def __init__(self, message: str, status_code: int = 422):
         super().__init__(status_code=status_code, detail=message)
+
+
+@contextmanager
+def decoding(slot: threading.Semaphore = _DECODE_SLOT):
+    """Hold a slot while a file is open. Blocking: never use it on the event loop."""
+    if not slot.acquire(timeout=DECODE_WAIT_SECONDS):
+        raise UploadRejected("Stallion is busy reading other files. Nothing was saved. Try again in a minute.", 503)
+    try:
+        yield
+    finally:
+        slot.release()
+
+
+class RequestSizeLimit:
+    """ASGI middleware: refuse a body over MAX_REQUEST_BYTES, whatever its headers say."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        too_big = f"Uploads are limited to {MAX_REQUEST_BYTES // MB} MB in total."
+        length = dict(scope["headers"]).get(b"content-length", b"0")
+        if not length.isdigit() or int(length) > MAX_REQUEST_BYTES:
+            return await JSONResponse({"detail": too_big}, 413)(scope, receive, send)
+        received = 0
+
+        async def counted():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_REQUEST_BYTES:  # raised into whatever is reading the body
+                raise UploadRejected(too_big, 413)
+            return message
+
+        await self.app(scope, counted, send)
 
 
 @dataclass(frozen=True)
@@ -68,10 +114,11 @@ def _probe_pdf(name: str, raw: bytes) -> str:
     """Return the PDF's text layer, or refuse the file."""
     unreadable = f"{name} is damaged or not a readable PDF. Open it, save a fresh copy and upload that."
     try:
-        out = subprocess.run(
-            [sys.executable, "-I", str(_PROBE), str(MAX_PDF_PAGES)],
-            input=raw, capture_output=True, timeout=PDF_PROBE_SECONDS,
-        )
+        with decoding(_PDF_SLOTS):
+            out = subprocess.run(
+                [sys.executable, "-I", str(_PROBE), str(MAX_PDF_PAGES)],
+                input=raw, capture_output=True, timeout=PDF_PROBE_SECONDS,
+            )
         info = json.loads(out.stdout) if out.returncode == 0 else None
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
         info = None
@@ -91,7 +138,7 @@ def _clean_image(name: str, raw: bytes) -> bytes:
     from PIL import Image, ImageOps
 
     try:
-        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as img:
+        with decoding(), Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as img:
             if img.width * img.height > MAX_IMAGE_PIXELS:
                 raise UploadRejected(f"{name} has too many pixels. Upload a smaller photo or scan.")
             img = ImageOps.exif_transpose(img).convert("RGB")
