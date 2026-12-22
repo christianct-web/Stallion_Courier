@@ -42,6 +42,12 @@ STATUS_TRANSITIONS: Dict[str, set] = {
 
 # F11: once a declaration reaches these states, its content is locked.
 LOCKED_STATUSES = {"approved", "submitted", "receipted"}
+# Written only by the review, pack and invoice endpoints. A client that saves a
+# stale copy of the whole record must not wipe or forge them.
+SERVER_FIELDS = {
+    "reviewed_by", "reviewed_at", "receipt_number", "revised_at", "revision_note",
+    "export_events", "last_export", "last_pack", "brokerage_invoices",
+}
 CONTENT_FIELDS = {"header", "worksheet", "items", "containers", "declaration_type", "client_id"}
 
 
@@ -154,6 +160,8 @@ def declarations_upsert(req: Dict[str, Any]):
     if not row_id:
         raise HTTPException(status_code=400, detail="id is required")
 
+    req = {k: v for k, v in req.items() if k not in SERVER_FIELDS}
+
     def _create() -> Dict[str, Any]:
         # New records may only be created in a pre-review state. A client
         # sending status=approved/submitted/receipted would otherwise mint a
@@ -208,7 +216,15 @@ def declarations_upsert(req: Dict[str, Any]):
 
 @router.delete("/declarations/{declaration_id}")
 def declarations_delete(declaration_id: str):
-    if not declarations_repo.delete(declaration_id):
+    def _deletable(row: Dict[str, Any]) -> None:
+        status = str(row.get("status", "")).lower()
+        if status in LOCKED_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"This declaration is {status}, so it can't be deleted.",
+            )
+
+    if not declarations_repo.delete(declaration_id, check=_deletable):
         raise HTTPException(status_code=404, detail="Declaration not found")
     return {"ok": True, "id": declaration_id}
 
@@ -246,6 +262,18 @@ def declarations_review(declaration_id: str, req: Dict[str, Any], request: Reque
                 detail="Broker or administrator role required for this status transition",
             )
         reviewed_by = user.name
+        receipt = str(req.get("receipt_number") or "").strip()
+
+        if action == current:
+            # A double click or retry: keep who reviewed it, and when.
+            if action != "receipted" or not receipt or receipt == row.get("receipt_number"):
+                return row
+            if row.get("receipt_number"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Receipt {row['receipt_number']} is already recorded on this declaration.",
+                )
+            return {**row, "receipt_number": receipt}
 
         patch: Dict[str, Any] = {
             "status":       action,
@@ -254,8 +282,8 @@ def declarations_review(declaration_id: str, req: Dict[str, Any], request: Reque
             "reviewed_at":  datetime.now(timezone.utc).isoformat(),
         }
 
-        if action == "receipted" and req.get("receipt_number"):
-            patch["receipt_number"] = req["receipt_number"]
+        if action == "receipted" and receipt:
+            patch["receipt_number"] = receipt
 
         # F10/F11: the review endpoint no longer accepts content edits
         # (header/worksheet/items/client_id/declaration_type). Reviewing and

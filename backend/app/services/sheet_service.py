@@ -13,6 +13,7 @@ Drop into backend/app/services/sheet_service.py
 """
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -46,9 +47,10 @@ def _f(v: Any, default: float = 0.0) -> float:
     if v is None or v == "":
         return default
     try:
-        return float(v)
+        n = float(v)
     except (TypeError, ValueError):
         return default
+    return n if math.isfinite(n) else default
 
 
 # ── per-line compute (Stallion duty math) ────────────────────────────────────

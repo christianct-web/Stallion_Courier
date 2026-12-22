@@ -39,6 +39,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from openpyxl import load_workbook
 
+from .extraction_service import parse_amount
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -54,17 +56,19 @@ def _to_int(v: Any, default: int = 0) -> int:
         return default
     try:
         return int(float(v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
-def _to_float(v: Any, default: float = 0.0) -> float:
-    if v is None or v == "":
-        return default
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
+def _amount(v: Any, label: str, row: int, warnings: List[str]) -> float:
+    """A cell's number. Text that isn't one is reported, never silently 0."""
+    if v is None or str(v).strip() == "":
+        return 0.0
+    n = parse_amount(v)
+    if n is None:
+        warnings.append(f"Row {row}: {label} “{str(v)[:40]}” could not be read as a number and was left at 0.")
+        return 0.0
+    return n
 
 
 # ── Header extraction ────────────────────────────────────────────────────────
@@ -141,7 +145,7 @@ def _find_header_row(ws) -> int:
     return 9  # default to row 9 (TTPOST default)
 
 
-def _iter_data_rows(ws, start_row: int):
+def _iter_data_rows(ws, start_row: int, warnings: List[str]):
     """
     Yield (row_index, cells) tuples for each data row.
     Stops when 3 consecutive rows have no description AND no cost.
@@ -166,10 +170,10 @@ def _iter_data_rows(ws, start_row: int):
             "importer": _to_str(ws.cell(row=row, column=4).value), # D
             "description": description,                          # E
             "packages": _to_int(ws.cell(row=row, column=6).value, default=1),  # F
-            "weight_kg": _to_float(ws.cell(row=row, column=7).value),  # G
+            "weight_kg": _amount(ws.cell(row=row, column=7).value, "weight", row, warnings),  # G
             "thn": _to_str(ws.cell(row=row, column=8).value).replace(".", ""),  # H
-            "cost_usd": _to_float(cost),                          # J
-            "freight_usd": _to_float(ws.cell(row=row, column=11).value),  # K
+            "cost_usd": _amount(cost, "cost", row, warnings),                          # J
+            "freight_usd": _amount(ws.cell(row=row, column=11).value, "freight", row, warnings),  # K
         }
 
 
@@ -224,7 +228,7 @@ def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
     data_start = header_row + 1
 
     lines: List[Dict[str, Any]] = []
-    for row_idx, row_data in _iter_data_rows(ws, data_start):
+    for row_idx, row_data in _iter_data_rows(ws, data_start, warnings):
         # Skip lines that are clearly invalid (no description AND no cost)
         if not row_data["description"] and row_data["cost_usd"] == 0:
             continue

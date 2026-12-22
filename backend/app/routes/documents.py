@@ -3,8 +3,10 @@ Stallion Document Generation routes — pack export, costing PDF, brokerage invo
 """
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any, Dict
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
@@ -18,6 +20,21 @@ from ..store_clients import load_clients
 from ..broker_profile import get_broker_profile
 
 router = APIRouter(tags=["documents"])
+
+# A repeat within this time, with nothing changed, is a double click or a retry.
+_REPEAT_WINDOW = timedelta(minutes=10)
+
+
+def _fingerprint(*inputs: Any) -> str:
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _is_repeat(made: Dict[str, Any], key: str, doc_ids: List[str]) -> bool:
+    """True when `made` is the same job, just done, with its files still there."""
+    if made.get("key") != key or not doc_ids:
+        return False
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(made["at"])
+    return age < _REPEAT_WINDOW and all(resolve_generated_file(d) for d in doc_ids)
 
 
 # ─── Costing / estimate document ──────────────────────────────────────────────
@@ -88,7 +105,23 @@ def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
         code = (decl.get("header") or {}).get("consigneeCode", "")
         if code:
             client = next((c for c in load_clients() if c.get("consigneeCode","").upper() == code.upper()), {})
-    brokerage_fee = float(req.get("brokerage_fee_ttd") or client.get("defaultBrokerageFee") or 0)
+    # Zero is a value: only an absent fee falls back to the client's usual one.
+    fee = req.get("brokerage_fee_ttd")
+    brokerage_fee = float(client.get("defaultBrokerageFee") or 0) if fee in (None, "") else float(fee)
+
+    key = _fingerprint(decl.get("header"), decl.get("worksheet"), decl.get("items"), decl.get("receipt_number"),
+                       decl.get("reference_number"), client, brokerage_fee,
+                       req.get("invoice_number"), req.get("notes"), get_broker_profile())
+
+    def _made(row: Dict[str, Any]) -> str | None:
+        return next((i["docId"] for i in reversed(row.get("brokerage_invoices") or [])
+                     if _is_repeat(i, key, [i["docId"]])), None)
+
+    def _reply(doc_id: str) -> Dict[str, Any]:
+        return {"ok": True, "doc_id": doc_id, "download_url": f"/pack/file/{doc_id}"}
+
+    if made := _made(decl):
+        return _reply(made)
     doc_id, _ = generate_brokerage_invoice(
         declaration=decl,
         client=client,
@@ -96,15 +129,19 @@ def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
         invoice_number=str(req.get("invoice_number") or ""),
         notes=str(req.get("notes") or ""),
     )
-    inv_rec = {"docId": doc_id, "brokerageFee": brokerage_fee, "generatedAt": datetime.utcnow().isoformat() + "Z"}
+    inv_rec = {"docId": doc_id, "brokerageFee": brokerage_fee, "generatedAt": datetime.utcnow().isoformat() + "Z",
+               "key": key, "at": datetime.now(timezone.utc).isoformat()}
+    result = {"doc_id": doc_id}
 
     def _add_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
-        existing = row.get("brokerage_invoices") or []
-        existing.append(inv_rec)
-        return {**row, "brokerage_invoices": existing}
+        # The other half of a double click may have finished first: keep its invoice.
+        if made := _made(row):
+            result["doc_id"] = made
+            return row
+        return {**row, "brokerage_invoices": [*(row.get("brokerage_invoices") or []), inv_rec]}
 
     declarations_repo.update(declaration_id, _add_invoice)
-    return {"ok": True, "doc_id": doc_id, "download_url": f"/pack/file/{doc_id}"}
+    return _reply(result["doc_id"])
 
 
 # ─── Pack generation ──────────────────────────────────────────────────────────
@@ -150,6 +187,15 @@ def pack_generate(req: Dict[str, Any]):
             "items": row.get("items") or [],
             "containers": row.get("containers") or [],
         }
+        key = _fingerprint(req["header"], req["worksheet"], req["items"], req["containers"], get_broker_profile())
+
+        def _made(r: Dict[str, Any]) -> Dict[str, Any] | None:
+            last = r.get("last_pack") or {}
+            docs = [d["ref"] for d in (last.get("result") or {}).get("documents") or []]
+            return last["result"] if _is_repeat(last, key, docs) else None
+
+        if made := _made(row):
+            return made
 
     result = generate_pack(req)
 
@@ -163,7 +209,13 @@ def pack_generate(req: Dict[str, Any]):
             ),
             "preflight": result.get("preflight", {}).get("counts", {}),
         }
+        kept = {"result": result}
+
         def _add_export_event(row: Dict[str, Any]) -> Dict[str, Any]:
+            # The other half of a double click may have finished first: keep its pack.
+            if made := _made(row):
+                kept["result"] = made
+                return row
             events = row.get("export_events") or []
             if not isinstance(events, list):
                 events = []
@@ -172,9 +224,11 @@ def pack_generate(req: Dict[str, Any]):
                 **row,
                 "export_events": events[-10:],
                 "last_export":   event,
+                "last_pack":     {"key": key, "at": datetime.now(timezone.utc).isoformat(), "result": result},
             }
 
         declarations_repo.update(str(declaration_id), _add_export_event)
+        return kept["result"]
 
     return result
 
