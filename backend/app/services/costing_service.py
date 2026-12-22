@@ -47,17 +47,16 @@ def _pct(v: Any) -> str:
 
 
 def item_taxes(item: Dict[str, Any], exch: float, duty_pct: float, surcharge_pct: float, vat_pct: float) -> Dict[str, float]:
-    """One item's CIF and taxes. An amount stored on the item wins, including 0
-    (an exempt item); only a missing one is worked out from the rates."""
-    def stored(key: str, worked_out: float) -> float:
-        v = item.get(key)
-        return worked_out if v in (None, "") else float(v)
+    """One item's CIF and taxes: the amounts stored on it, or worked out from the rates.
 
-    # A stored CIF of 0 means "not worked out yet", unlike a tax of 0.
+    A stored tax of 0 is worked out again, exactly as the LB-01 worksheet
+    (pack_service) does, so the two never disagree. Whether 0 should stand is a
+    question for the broker; change both together.
+    """
     cif = float(item.get("cifValue") or 0) or float(item.get("itemValue") or 0) * exch
-    duty = stored("dutyAmount", cif * duty_pct / 100)
-    surcharge = stored("otherTax", cif * surcharge_pct / 100)
-    vat = stored("vatAmount", (cif + duty + surcharge) * vat_pct / 100)
+    duty = float(item.get("dutyAmount") or cif * duty_pct / 100)
+    surcharge = float(item.get("otherTax") or cif * surcharge_pct / 100)
+    vat = float(item.get("vatAmount") or (cif + duty + surcharge) * vat_pct / 100)
     return {"cif": cif, "duty": duty, "surcharge": surcharge, "vat": vat, "total": duty + surcharge + vat}
 
 
@@ -404,6 +403,10 @@ def generate_costing_pdf(
     t(ICR["vat"]  - 2, y - 9, _n(item_total_vat),  "Helvetica-Bold", 8, align="right")
     t(ICR["total"]- 2, y - 9, _n(item_total_all),  "Helvetica-Bold", 8, align="right")
     y -= ITOTH
+    if items and abs(item_total_all - total_govt) > 0.01 * len(items) + 0.02:
+        t(ML + 4, y - 8, f"Line subtotals (TT$ {_n(item_total_all)}) do not match the duties and taxes below "
+          f"(TT$ {_n(total_govt)}). The amounts below are used for the total.", "Helvetica-Oblique", 7)
+        y -= 10
     y -= 5
 
     # ══════════════════════════════════════════════════════════════════════════
