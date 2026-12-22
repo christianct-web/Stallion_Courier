@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -35,6 +37,106 @@ def _fmt(v: float, prefix: str = "TT$") -> str:
     return f"{prefix} {v:,.2f}"
 
 
+_USUAL_USER_FEE = 40.0
+_CENTS = 0.02  # three taxes rounded one by one can be this far from a rounded total
+
+
+def invoice_breakdown(declaration: Dict[str, Any]) -> Dict[str, Any]:
+    """The government charges a brokerage invoice bills. The on-screen preview and
+    the PDF both use this.
+
+    Saved figures are billed as saved. Where the parts don't support the saved
+    total, or a figure had to be worked out, ``issues`` says so and the invoice
+    is only issued once a person has acknowledged this exact breakdown (``check``).
+    """
+    ws = declaration.get("worksheet") or {}
+    issues: List[str] = []
+
+    def saved(key: str) -> Optional[float]:
+        v = ws.get(key)
+        return None if v is None or str(v).strip() == "" else float(v)
+
+    rate = saved("exchange_rate")
+    if not rate:
+        rate = 6.77
+        issues.append("No exchange rate is saved. 6.77 was used.")
+    calc = calculate_from_dict({**ws, "exchange_rate": rate})
+
+    # ── CIF ──
+    fob, cif_foreign, cif = calc["fob_f"], calc["cif_f"], saved("cif_local")
+    bare_fob = saved("fob_foreign") or saved("invoice_value_foreign") or 0.0
+    bare_cif = round((cif_foreign - fob + bare_fob) * rate, 2)  # without inland charges and uplift
+    if cif is None:
+        cif = calc["cif_l"]
+        if abs(cif - bare_cif) > _CENTS:
+            issues.append(f"No CIF value is saved. With inland charges and uplift it is {_fmt(cif)}, which is shown; "
+                          f"without them it is {_fmt(bare_cif)}.")
+    elif abs(cif - calc["cif_l"]) > _CENTS:
+        if abs(cif - bare_cif) <= _CENTS:
+            fob, cif_foreign = bare_fob, round(cif_foreign - fob + bare_fob, 2)
+        else:
+            issues.append(f"The saved CIF value is {_fmt(cif)}, but the worksheet works out to {_fmt(calc['cif_l'])}. "
+                          "The saved value is shown.")
+
+    # ── charges ──
+    taxes = [("duty", "Import Duty"), ("surcharge", "Import Surcharge"), ("vat", "Value Added Tax (VAT)")]
+    missing = [label for key, label in taxes if saved(key) is None]
+    exam = calc["ces1"] + calc["ces2"]
+    user_fee, extra = saved("customs_user_fee"), saved("extra_fees_local")
+    total = saved("total_assessed")
+
+    # The fee is saved under either name, and older records may hold two fees.
+    # The saved total decides which reading is right.
+    both = user_fee is not None and extra is not None
+    if both:
+        one, two = [("Customs User Fee", user_fee)], [("Port / Other Fees", extra), ("Customs User Fee", user_fee)]
+        readings = [one, two] if user_fee == extra else [two, one]
+    elif user_fee is None and extra is None:
+        readings = [[("Customs User Fee", _USUAL_USER_FEE)], []]
+    else:
+        readings = [[("Customs User Fee", user_fee if extra is None else extra)]]
+
+    def rows(worked_out: bool, fees: List[tuple]) -> List[Dict[str, Any]]:
+        out = [(label, calc[key] if worked_out or saved(key) is not None else 0.0) for key, label in taxes]
+        out = [r for r in [*out, ("Container Examination Fees", exam)] if r[1]] + fees
+        return [{"label": label, "amount": round(amount, 2)} for label, amount in out]
+
+    def added(charges: List[Dict[str, Any]]) -> float:
+        return round(sum(c["amount"] for c in charges), 2)
+
+    if total is None:
+        charges = rows(True, readings[0])
+        total = added(charges)
+        if missing:
+            issues.append(f"No assessed amount is saved for {', '.join(missing)}. It was worked out from the worksheet's rates.")
+        if not both and user_fee is None and extra is None:
+            issues.append(f"No customs user fee is saved. The usual {_fmt(_USUAL_USER_FEE)} was used.")
+        if both and user_fee and extra:
+            issues.append(f"A customs user fee of {_fmt(user_fee)} and other fees of {_fmt(extra)} are both saved, and no "
+                          f"assessed total says whether both apply. {'One is' if user_fee == extra else 'Both are'} billed.")
+    else:
+        total = round(total, 2)
+        charges = next((c for fees in readings for c in [rows(True, fees)] if abs(added(c) - total) <= _CENTS), None)
+        if charges is None:
+            charges = rows(False, readings[-1] if user_fee is None and extra is None else readings[0])
+            issues.append(f"The saved total is {_fmt(total)}, but the saved duty, taxes and fees come to {_fmt(added(charges))}: "
+                          f"a difference of {_fmt(round(total - added(charges), 2))}. The saved total is billed.")
+            charges.append({"label": "Assessed amount not broken down", "amount": round(total - added(charges), 2)})
+        else:
+            if gap := round(total - added(charges), 2):
+                charges.append({"label": "Rounding", "amount": gap})
+            if user_fee is None and extra is None and not any(c["label"] == "Customs User Fee" for c in charges):
+                issues.append("No customs user fee is saved and the saved total does not include one, so none is billed.")
+
+    out = {
+        "currency": (declaration.get("header") or {}).get("currency") or "USD", "exchange_rate": rate,
+        "fob_foreign": fob, "freight_foreign": calc["freight_f"], "insurance_foreign": calc["insurance_f"],
+        "cif_foreign": cif_foreign, "cif_ttd": round(cif, 2),
+        "charges": charges, "total": total, "issues": issues,
+    }
+    return {**out, "check": hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()[:16]}
+
+
 def generate_brokerage_invoice(
     declaration: Dict[str, Any],
     client: Dict[str, Any],
@@ -55,31 +157,9 @@ def generate_brokerage_invoice(
     decl_ref  = declaration.get("reference_number") or header.get("declarationRef", "—")
 
     # ── Financial figures ─────────────────────────────────────────────────────
-    # The worksheet's own calculation. The user fee is stored under either name
-    # and total_assessed already includes it, so adding it here charged it twice.
-    def _absent(*keys: str) -> bool:
-        return all(worksheet.get(k) in (None, "") for k in keys)
-
-    ws = dict(worksheet)
-    if _absent("exchange_rate"):
-        ws["exchange_rate"] = 6.77
-    if _absent("customs_user_fee", "extra_fees_local"):
-        ws["customs_user_fee"] = 40
-    calc = calculate_from_dict(ws)
-    currency         = header.get("currency") or "USD"
-    ex_rate          = calc["exch"]
-    fob_foreign      = calc["fob_f"]
-    freight_foreign  = calc["freight_f"]
-    ins_foreign      = calc["insurance_f"]
-    cif_foreign      = calc["cif_f"]
-    cif_ttd          = calc["cif_l"]
-    duty             = calc["duty"]
-    surcharge        = calc["surcharge"]
-    vat              = calc["vat"]
-    exam_fees        = calc["ces1"] + calc["ces2"]
-    customs_user_fee = calc["cfu"]
-    grand_total_govt = calc["grand_total"]
-    grand_total_all  = grand_total_govt + brokerage_fee_ttd
+    b = invoice_breakdown(declaration)
+    currency        = b["currency"]
+    grand_total_all = b["total"] + brokerage_fee_ttd
 
     def _fmt_foreign(v: float) -> str:
         return f"{currency} {v:,.2f}"
@@ -257,30 +337,23 @@ def generate_brokerage_invoice(
         text(col_r, y, amount_str, font, 9, col, align="right")
         y -= row_h
 
-    fin_row("Invoice Value (FOB)",    _fmt_foreign(fob_foreign))
-    if freight_foreign:
-        fin_row("Freight",            _fmt_foreign(freight_foreign))
-    if ins_foreign:
-        fin_row("Insurance",          _fmt_foreign(ins_foreign))
-    fin_row(f"CIF Value ({currency} × {ex_rate:.5f})", _fmt_foreign(cif_foreign))
-    fin_row("CIF Value (TTD)",        _fmt(cif_ttd))
+    fin_row("Invoice Value (FOB)",    _fmt_foreign(b["fob_foreign"]))
+    if b["freight_foreign"]:
+        fin_row("Freight",            _fmt_foreign(b["freight_foreign"]))
+    if b["insurance_foreign"]:
+        fin_row("Insurance",          _fmt_foreign(b["insurance_foreign"]))
+    fin_row(f"CIF Value ({currency} × {b['exchange_rate']:.5f})", _fmt_foreign(b["cif_foreign"]))
+    fin_row("CIF Value (TTD)",        _fmt(b["cif_ttd"]))
     y -= 4
     line(col_l, y, col_r, y, BORDER, 0.3)
     y -= 10
-    if duty:
-        fin_row("Import Duty",        _fmt(duty))
-    if surcharge:
-        fin_row("Import Surcharge",   _fmt(surcharge))
-    if vat:
-        fin_row("Value Added Tax (VAT)", _fmt(vat))
-    if exam_fees:
-        fin_row("Container Examination Fees", _fmt(exam_fees))
-    fin_row("Customs User Fee",       _fmt(customs_user_fee))
+    for charge in b["charges"]:
+        fin_row(charge["label"], _fmt(charge["amount"]))
 
     y -= 4
     line(col_l, y, col_r, y, GREEN_DARK, 0.8)
     y -= 12
-    fin_row("Total Government Charges", _fmt(grand_total_govt), bold=True)
+    fin_row("Total Government Charges", _fmt(b["total"]), bold=True)
 
     y -= 8
     line(L, y, R, y, BORDER, 0.5)

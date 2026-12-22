@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse
 
 from ..services.pack_service import generate_pack, resolve_generated_file
 from ..services.costing_service import generate_costing_pdf
-from ..services.invoice_service import generate_brokerage_invoice
+from ..services.invoice_service import generate_brokerage_invoice, invoice_breakdown
+from ..auth import current_user
 from ..repository import declarations_repo
 from ..store import load_declarations
 from ..store_clients import load_clients
@@ -91,57 +92,67 @@ def costing_from_worksheet(req: Dict[str, Any]):
 
 # ─── Brokerage invoice generation ─────────────────────────────────────────────
 
-@router.post("/declarations/{declaration_id}/brokerage-invoice")
-def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
-    all_decls = load_declarations()
-    decl = next((d for d in all_decls if str(d.get("id")) == declaration_id), None)
+@router.get("/declarations/{declaration_id}/brokerage-invoice/breakdown")
+def brokerage_invoice_breakdown(declaration_id: str):
+    """The government charges the invoice would bill, for the preview."""
+    decl = declarations_repo.get(declaration_id)
     if not decl:
         raise HTTPException(status_code=404, detail="Declaration not found")
-    client: Dict[str, Any] = {}
-    client_id = req.get("client_id", "")
-    if client_id:
-        client = next((c for c in load_clients() if c.get("id") == client_id), {})
-    else:
-        code = (decl.get("header") or {}).get("consigneeCode", "")
-        if code:
-            client = next((c for c in load_clients() if c.get("consigneeCode","").upper() == code.upper()), {})
-    # Zero is a value: only an absent fee falls back to the client's usual one.
-    fee = req.get("brokerage_fee_ttd")
-    brokerage_fee = float(client.get("defaultBrokerageFee") or 0) if fee in (None, "") else float(fee)
+    return invoice_breakdown(decl)
 
-    key = _fingerprint(decl.get("header"), decl.get("worksheet"), decl.get("items"), decl.get("receipt_number"),
-                       decl.get("reference_number"), client, brokerage_fee,
-                       req.get("invoice_number"), req.get("notes"), get_broker_profile())
 
-    def _made(row: Dict[str, Any]) -> str | None:
-        return next((i["docId"] for i in reversed(row.get("brokerage_invoices") or [])
-                     if _is_repeat(i, key, [i["docId"]])), None)
+@router.post("/declarations/{declaration_id}/brokerage-invoice")
+def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
+    clients = load_clients()
+    result: Dict[str, str] = {}
 
-    def _reply(doc_id: str) -> Dict[str, Any]:
-        return {"ok": True, "doc_id": doc_id, "download_url": f"/pack/file/{doc_id}"}
+    # Generated with the record locked: the other half of a double click waits,
+    # then finds this invoice instead of making its own.
+    def _add_invoice(decl: Dict[str, Any]) -> Dict[str, Any]:
+        client: Dict[str, Any] = {}
+        client_id = req.get("client_id", "")
+        if client_id:
+            client = next((c for c in clients if c.get("id") == client_id), {})
+        else:
+            code = (decl.get("header") or {}).get("consigneeCode", "")
+            if code:
+                client = next((c for c in clients if c.get("consigneeCode","").upper() == code.upper()), {})
+        # Zero is a value: only an absent fee falls back to the client's usual one.
+        fee = req.get("brokerage_fee_ttd")
+        brokerage_fee = float(client.get("defaultBrokerageFee") or 0) if fee in (None, "") else float(fee)
 
-    if made := _made(decl):
-        return _reply(made)
-    doc_id, _ = generate_brokerage_invoice(
-        declaration=decl,
-        client=client,
-        brokerage_fee_ttd=brokerage_fee,
-        invoice_number=str(req.get("invoice_number") or ""),
-        notes=str(req.get("notes") or ""),
-    )
-    inv_rec = {"docId": doc_id, "brokerageFee": brokerage_fee, "generatedAt": datetime.utcnow().isoformat() + "Z",
-               "key": key, "at": datetime.now(timezone.utc).isoformat()}
-    result = {"doc_id": doc_id}
+        breakdown = invoice_breakdown(decl)
+        if breakdown["issues"] and req.get("acknowledged") != breakdown["check"]:
+            raise HTTPException(status_code=409, detail={
+                "message": "Check these figures before the invoice is issued. " + " ".join(breakdown["issues"]),
+                "breakdown": breakdown})
 
-    def _add_invoice(row: Dict[str, Any]) -> Dict[str, Any]:
-        # The other half of a double click may have finished first: keep its invoice.
-        if made := _made(row):
+        key = _fingerprint(decl.get("header"), decl.get("worksheet"), decl.get("items"), decl.get("receipt_number"),
+                           decl.get("reference_number"), client, brokerage_fee,
+                           req.get("invoice_number"), req.get("notes"), get_broker_profile())
+        invoices = decl.get("brokerage_invoices") or []
+        made = next((i["docId"] for i in reversed(invoices) if _is_repeat(i, key, [i["docId"]])), None)
+        if made:
             result["doc_id"] = made
-            return row
-        return {**row, "brokerage_invoices": [*(row.get("brokerage_invoices") or []), inv_rec]}
+            return decl
+        result["doc_id"], _ = generate_brokerage_invoice(
+            declaration=decl,
+            client=client,
+            brokerage_fee_ttd=brokerage_fee,
+            invoice_number=str(req.get("invoice_number") or ""),
+            notes=str(req.get("notes") or ""),
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        inv_rec = {"docId": result["doc_id"], "brokerageFee": brokerage_fee,
+                   "generatedAt": datetime.utcnow().isoformat() + "Z", "key": key, "at": now}
+        if breakdown["issues"]:
+            user = current_user()
+            inv_rec["acknowledged"] = {"by": user.name if user else "", "at": now, "issues": breakdown["issues"]}
+        return {**decl, "brokerage_invoices": [*invoices, inv_rec]}
 
-    declarations_repo.update(declaration_id, _add_invoice)
-    return _reply(result["doc_id"])
+    if declarations_repo.update(declaration_id, _add_invoice) is None:
+        raise HTTPException(status_code=404, detail="Declaration not found")
+    return {"ok": True, "doc_id": result["doc_id"], "download_url": f"/pack/file/{result['doc_id']}"}
 
 
 # ─── Pack generation ──────────────────────────────────────────────────────────
@@ -149,19 +160,14 @@ def brokerage_invoice_generate(declaration_id: str, req: Dict[str, Any]):
 @router.post("/pack/generate")
 def pack_generate(req: Dict[str, Any]):
     declaration_id = req.get("declaration_id")
-    all_items = None
-    row_idx: int | None = None
+    if not declaration_id:
+        return generate_pack(req)
 
-    if declaration_id:
-        all_items = load_declarations()
-        row_idx = next(
-            (i for i, r in enumerate(all_items) if str(r.get("id")) == str(declaration_id)),
-            None,
-        )
-        if row_idx is None:
-            raise HTTPException(status_code=404, detail="Declaration not found")
+    kept: Dict[str, Any] = {}
 
-        row = all_items[row_idx]
+    # Generated with the record locked, so a double click makes one pack and the
+    # approval can't be withdrawn half way.
+    def _export(row: Dict[str, Any]) -> Dict[str, Any]:
         row_status = str(row.get("status", "")).lower()
         # F7: only APPROVED declarations may generate an uploadable pack.
         # pending_review previously slipped through and could produce a
@@ -171,35 +177,25 @@ def pack_generate(req: Dict[str, Any]):
                 status_code=409,
                 detail=f"Declaration must be approved by a broker before export (current: {row_status}). Complete the review first.",
             )
-
-    if declaration_id and all_items is not None and row_idx is not None:
         # The approved-status gate above certifies the STORED snapshot, so the
         # pack must be generated from it. Request-body content is ignored —
         # otherwise a caller could pass an approved id with modified
         # header/items and receive uploadable PDF/XML for data that was never
         # approved. Edits go through the upsert endpoint (which invalidates
         # approval), never through pack generation.
-        row = all_items[row_idx]
-        req = {
-            **req,
+        stored = {
             "header": row.get("header") or {},
             "worksheet": row.get("worksheet") or {},
             "items": row.get("items") or [],
             "containers": row.get("containers") or [],
         }
-        key = _fingerprint(req["header"], req["worksheet"], req["items"], req["containers"], get_broker_profile())
+        key = _fingerprint(*stored.values(), get_broker_profile())
+        last = row.get("last_pack") or {}
+        if _is_repeat(last, key, [d["ref"] for d in (last.get("result") or {}).get("documents") or []]):
+            kept["result"] = last["result"]
+            return row
 
-        def _made(r: Dict[str, Any]) -> Dict[str, Any] | None:
-            last = r.get("last_pack") or {}
-            docs = [d["ref"] for d in (last.get("result") or {}).get("documents") or []]
-            return last["result"] if _is_repeat(last, key, docs) else None
-
-        if made := _made(row):
-            return made
-
-    result = generate_pack(req)
-
-    if declaration_id and all_items is not None and row_idx is not None:
+        result = kept["result"] = generate_pack({**req, **stored})
         event = {
             "at":       result.get("generatedAt"),
             "status":   result.get("status"),
@@ -209,28 +205,19 @@ def pack_generate(req: Dict[str, Any]):
             ),
             "preflight": result.get("preflight", {}).get("counts", {}),
         }
-        kept = {"result": result}
+        events = row.get("export_events") or []
+        if not isinstance(events, list):
+            events = []
+        return {
+            **row,
+            "export_events": [*events, event][-10:],
+            "last_export":   event,
+            "last_pack":     {"key": key, "at": datetime.now(timezone.utc).isoformat(), "result": result},
+        }
 
-        def _add_export_event(row: Dict[str, Any]) -> Dict[str, Any]:
-            # The other half of a double click may have finished first: keep its pack.
-            if made := _made(row):
-                kept["result"] = made
-                return row
-            events = row.get("export_events") or []
-            if not isinstance(events, list):
-                events = []
-            events.append(event)
-            return {
-                **row,
-                "export_events": events[-10:],
-                "last_export":   event,
-                "last_pack":     {"key": key, "at": datetime.now(timezone.utc).isoformat(), "result": result},
-            }
-
-        declarations_repo.update(str(declaration_id), _add_export_event)
-        return kept["result"]
-
-    return result
+    if declarations_repo.update(str(declaration_id), _export) is None:
+        raise HTTPException(status_code=404, detail="Declaration not found")
+    return kept["result"]
 
 
 @router.get("/pack/file/{doc_id}")
