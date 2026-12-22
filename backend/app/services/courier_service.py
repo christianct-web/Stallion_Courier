@@ -31,6 +31,7 @@ import uuid
 from . import courier_duty, courier_matcher
 from ..repository import manifests_repo
 from ..store_courier import load_manifests
+from .extraction_service import parse_amount
 
 logger = logging.getLogger("stallion.courier.service")
 
@@ -67,6 +68,14 @@ def _ensure_float(v: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
     return n if math.isfinite(n) else default
+
+
+def _usd(v: Any, label: str) -> float:
+    """A cost or freight to save. Blank is 0; anything that isn't zero or more is refused."""
+    n = 0.0 if v is None or v == "" else parse_amount(v)
+    if n is None or n < 0:
+        raise ValueError(f"{label} “{str(v)[:40]}” is not an amount of zero or more.")
+    return n
 
 
 def _compute_line(line: Dict[str, Any], exch_rate: float) -> Dict[str, Any]:
@@ -262,8 +271,8 @@ def _new_line(payload: Dict[str, Any]) -> Dict[str, Any]:
         "packages": int(_ensure_float(payload.get("packages"), default=1)),
         "weight_kg": _ensure_float(payload.get("weight_kg")),
         "thn": (payload.get("thn") or "").strip().replace(".", ""),
-        "cost_usd": _ensure_float(payload.get("cost_usd")),
-        "freight_usd": _ensure_float(payload.get("freight_usd")),
+        "cost_usd": _usd(payload.get("cost_usd"), "Cost"),
+        "freight_usd": _usd(payload.get("freight_usd"), "Freight"),
         "duty_rate_override": payload.get("duty_rate_override"),
         "exemption_override": payload.get("exemption_override"),
         # Auto-classification metadata. Persisted so the UI can show
@@ -323,8 +332,10 @@ def update_line(manifest_id: str, line_id: str, patch: Dict[str, Any]) -> Option
                 continue
             if k in ("packages",):
                 line[k] = int(_ensure_float(v, default=1))
-            elif k in ("weight_kg", "cost_usd", "freight_usd"):
+            elif k == "weight_kg":
                 line[k] = _ensure_float(v)
+            elif k in ("cost_usd", "freight_usd"):
+                line[k] = _usd(v, "Cost" if k == "cost_usd" else "Freight")
             elif k == "thn":
                 new_thn = (v or "").strip().replace(".", "")
                 if new_thn != line.get("thn", ""):

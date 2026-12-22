@@ -84,12 +84,12 @@ def manifests_from_template(
         )
 
     rejected = parsed["rejected"]
-    details = [f"Row {r['row']} {r['reason']}: {r['text']}" for r in rejected]
-    if rejected and leave_out_rows != ",".join(str(r["row"]) for r in rejected):
+    importable = len(parsed["lines"])
+    if rejected and (not importable or leave_out_rows != ",".join(str(r["row"]) for r in rejected)):
         raise HTTPException(status_code=422, detail={
             "message": f"{len(rejected)} row{'' if len(rejected) == 1 else 's'} can't be imported. Nothing was saved. "
-                       + ". ".join(details[:20]) + ". Correct the file, or import the rest without them.",
-            "rejected_rows": [r["row"] for r in rejected]})
+                       + ("Correct the file, or import the rest without them." if importable else "Correct the file."),
+            "rejected": rejected, "importable": importable, "warnings": parsed["warnings"]})
 
     try:
         manifest = courier_service.create_manifest({
@@ -114,7 +114,7 @@ def manifests_from_template(
             "lines_in_file": len(parsed["lines"]) + len(rejected),
             "lines_imported": len(manifest["lines"]),
             "lines_skipped": len(rejected),
-            "skipped_details": details,
+            "skipped_details": [f"Row {r['row']} {r['reason']}: {r['text']}" for r in rejected],
             "warnings": parsed["warnings"],
         },
     }
@@ -168,11 +168,11 @@ def lines_create(manifest_id: str, req: Dict[str, Any]):
     Add a line to a manifest. If `auto_classify=true` is passed, the
     matcher will attempt to fill in the THN from the description.
     """
-    auto = bool(req.pop("auto_classify", False))
-    if auto:
-        line = courier_service.add_line_with_auto_thn(manifest_id, req)
-    else:
-        line = courier_service.add_line(manifest_id, req)
+    add = courier_service.add_line_with_auto_thn if req.pop("auto_classify", False) else courier_service.add_line
+    try:
+        line = add(manifest_id, req)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not line:
         raise HTTPException(status_code=404, detail="Manifest not found")
     return line
@@ -180,7 +180,10 @@ def lines_create(manifest_id: str, req: Dict[str, Any]):
 
 @router.patch("/manifests/{manifest_id}/lines/{line_no}")
 def lines_update(manifest_id: str, line_no: int, req: Dict[str, Any], line_id: str):
-    line = courier_service.update_line(manifest_id, line_id, req)
+    try:
+        line = courier_service.update_line(manifest_id, line_id, req)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not line:
         raise HTTPException(status_code=404, detail="Manifest or line not found")
     return line

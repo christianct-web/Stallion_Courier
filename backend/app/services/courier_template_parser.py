@@ -52,24 +52,24 @@ def _to_str(v: Any) -> str:
     return str(v).strip()
 
 
-def _to_int(v: Any, default: int = 0) -> int:
-    if v is None or v == "":
+def _count(cell: Any, label: str, row: int, default: float, warnings: List[str]) -> float:
+    """Packages or weight. Neither is taxed, so a bad one is pointed out rather than refused."""
+    if _to_str(cell.value) == "":
         return default
-    try:
-        return int(float(v))
-    except (TypeError, ValueError, OverflowError):
+    n = parse_amount(cell.value)
+    if n is None or n < 0:
+        warnings.append(f"Row {row}: {label} “{str(cell.value)[:40]}” could not be used. {default:g} was entered instead.")
         return default
-
-
-def _amount(v: Any, label: str, row: int, warnings: List[str]) -> float:
-    """A cell's number. Text that isn't one is reported, never silently 0."""
-    if v is None or str(v).strip() == "":
-        return 0.0
-    n = parse_amount(v)
-    if n is None:
-        warnings.append(f"Row {row}: {label} “{str(v)[:40]}” could not be read as a number and was left at 0.")
-        return 0.0
     return n
+
+
+def _money_problem(value: Any, label: str) -> Optional[str]:
+    if _to_str(value) == "":
+        return None
+    n = parse_amount(value)
+    if n is None:
+        return f"has a {label} of “{str(value)[:40]}”, which is not a number"
+    return f"has a negative {label} ({n:,.2f})" if n < 0 else None
 
 
 # ── Header extraction ────────────────────────────────────────────────────────
@@ -147,49 +147,70 @@ def _find_header_row(ws) -> int:
 
 
 MAX_ROWS = 10_000
-_TOTAL_ROW = re.compile(r"(?:grand\s+|sub[\s-]?)?totals?\W*", re.IGNORECASE)
+_TOTAL_ROW = re.compile(
+    r"(?:grand\s+|sub[\s-]?)?totals?(?:\W+(?:cost|value|amount|cif|freight|weight|packages|pkgs|usd?|ttd?)|\W)*", re.IGNORECASE)
+_LABELS = dict(zip("BCDEFGHJK", ("waybill", "shipper", "importer", "description", "packages", "weight", "THN", "cost", "freight")))
 
 
-def _read_data_rows(ws, start_row: int, warnings: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _uncached_formulas(file_bytes: bytes, title: str, ws, start_row: int) -> Dict[int, str]:
+    """{row: label} for formulas saved without a result, which otherwise read as blank cells."""
+    wb = load_workbook(io.BytesIO(file_bytes), read_only=True)
+    try:
+        return {
+            cell.row: _LABELS[cell.column_letter]
+            for cells in wb[title].iter_rows(min_row=start_row, min_col=2, max_col=11) for cell in cells
+            if cell.data_type == "f" and cell.column_letter in _LABELS and ws.cell(cell.row, cell.column).value is None}
+    finally:
+        wb.close()
+
+
+def _read_data_rows(ws, start_row: int, formulas: Dict[int, str],
+                    warnings: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Every row to the end of the sheet, as (lines, rejected). Blank rows between
     entries don't end the data. A row that holds something but isn't a usable
-    entry is rejected with the reason, never dropped.
+    entry is rejected with the reason, never dropped or imported with a guess.
     """
-    if ws.max_row > start_row + MAX_ROWS:
-        raise ValueError(f"The sheet runs to row {ws.max_row:,}. A manifest can have at most {MAX_ROWS:,} rows. "
-                         "Delete the rows below the last entry and upload it again.")
     lines: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     for row in range(start_row, ws.max_row + 1):
-        # B-H, J, K. Column A is a printed line number and I, L onwards are the
-        # template's own rate and tax formulas; those alone don't make an entry.
-        cell = {c: ws.cell(row=row, column=i).value for i, c in enumerate("ABCDEFGHIJK", start=1) if c not in "AI"}
-        text = {c: _to_str(v) for c, v in cell.items()}
-        if not any(t and v != 0 for t, v in zip(text.values(), cell.values())):
+        # Column A is a printed line number and I, L onwards are the template's
+        # own rate and tax formulas; those alone don't make an entry.
+        cell = {c: ws[f"{c}{row}"] for c in _LABELS}
+        text = {c: _to_str(v.value) for c, v in cell.items()}
+        if row not in formulas and not any(t and cell[c].value != 0 for c, t in text.items()):
             continue
         described, costed, named = text["E"], text["J"], text["B"] or text["C"] or text["D"]
 
         reason = None
-        if not text["B"] and any(_TOTAL_ROW.fullmatch(_to_str(ws.cell(row=row, column=i).value)) for i in range(1, 6)):
+        if any(_TOTAL_ROW.fullmatch(t) for t in (_to_str(ws[f"A{row}"].value), text["B"], text["C"], text["D"], described)):
             reason = "looks like a totals row"
-        elif not described and (not costed or cell["J"] == 0):
+        elif row in formulas:
+            reason = (f"has a {formulas[row]} formula with no saved result. Open the file in Excel, save it "
+                      "and upload it again")
+        elif error := next((c for c, v in cell.items() if v.data_type == "e"), None):
+            reason = f"has an Excel error ({text[error]}) as its {_LABELS[error]}"
+        elif problem := _money_problem(cell["J"].value, "cost") or _money_problem(cell["K"].value, "freight"):
+            reason = problem
+        elif not described and (not costed or cell["J"].value == 0):
             reason = "has no description and no cost"
         elif not named and not (described and costed):
             reason = "has no waybill, shipper or importer, and no " + ("cost" if described else "description")
         if reason:
             rejected.append({"row": row, "reason": reason, "text": " / ".join(filter(None, text.values()))[:80]})
             continue
+        if not costed:
+            warnings.append(f"Row {row}: no cost is given, so no duty or tax is worked out until you enter one.")
         lines.append({
             "hawb": text["B"],
             "shipper": text["C"],
             "importer": text["D"],
             "description": described,
-            "packages": _to_int(cell["F"], default=1),
-            "weight_kg": _amount(cell["G"], "weight", row, warnings),
+            "packages": int(_count(cell["F"], "packages", row, 1, warnings)),
+            "weight_kg": _count(cell["G"], "weight", row, 0, warnings),
             "thn": text["H"].replace(".", ""),
-            "cost_usd": _amount(cell["J"], "cost", row, warnings),
-            "freight_usd": _amount(cell["K"], "freight", row, warnings),
+            "cost_usd": parse_amount(cell["J"].value) or 0.0,
+            "freight_usd": parse_amount(cell["K"].value) or 0.0,
             "source_row": row,
         })
     return lines, rejected
@@ -247,12 +268,15 @@ def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
     header_row = _find_header_row(ws)
     data_start = header_row + 1
 
-    lines, rejected = _read_data_rows(ws, data_start, warnings)
-    if not lines:
+    if ws.max_row > data_start + MAX_ROWS:
+        raise ValueError(f"The sheet runs to row {ws.max_row:,}. A manifest can have at most {MAX_ROWS:,} rows. "
+                         "Delete the rows below the last entry and upload it again.")
+    formulas = _uncached_formulas(file_bytes, ws.title, ws, data_start)
+    lines, rejected = _read_data_rows(ws, data_start, formulas, warnings)
+    if not lines and not rejected:
         raise ValueError(
             f"No data rows found starting at row {data_start}. "
             f"Make sure the file is a TTPOST express-consignment worksheet."
-            + "".join(f" Row {r['row']} {r['reason']}." for r in rejected[:5])
         )
 
     return {
