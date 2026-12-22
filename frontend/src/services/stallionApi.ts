@@ -341,9 +341,11 @@ export interface HsResult {
   code: string;
   description: string;
   dutyRate: string;
-  dutyPct?: number;
-  surchargePct?: number;
-  vatPct?: number;
+  /** null when the local tariff has no such code: the AI only suggested it. */
+  dutyPct?: number | null;
+  surchargePct?: number | null;
+  vatPct?: number | null;
+  needsReview?: boolean;
   notes: string;
 }
 

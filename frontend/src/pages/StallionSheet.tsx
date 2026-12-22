@@ -136,12 +136,12 @@ export default function StallionSheet() {
     const merged = { ...(sheet?.concession || {}), ...patch } as Concession;
     return guard(() => updateHeader(sheetId, { concession: merged }), "Could not save");
   }, [guard, sheetId, sheet]);
-  const patchLine = useCallback((n: number, patch: Partial<SheetLine>) =>
-    guard(() => updateLine(sheetId, n, patch), "Could not save line"), [guard, sheetId]);
+  const patchLine = useCallback((line: SheetLine, patch: Partial<SheetLine>) =>
+    guard(() => updateLine(sheetId, line, patch), "Could not save line"), [guard, sheetId]);
   const addRow = useCallback(() => guard(() => addLine(sheetId, {}), "Could not add line"), [guard, sheetId]);
-  const removeRow = useCallback((n: number) => {
-    if (!window.confirm(`Delete line ${n}?`)) return;
-    guard(() => deleteLine(sheetId, n), "Could not delete line").catch(() => {});
+  const removeRow = useCallback((line: SheetLine) => {
+    if (!window.confirm(`Delete line ${line.line_no}?`)) return;
+    guard(() => deleteLine(sheetId, line), "Could not delete line").catch(() => {});
   }, [guard, sheetId]);
   const reload = useCallback(async () => { await track(() => getSheet(sheetId)); }, [track, sheetId]);
 
@@ -159,13 +159,13 @@ export default function StallionSheet() {
 
   const advance = useCallback(async (t: Transition, extra: { notes?: string; receipt_number?: string }) => {
     try {
-      const s = await setStatus(sheetId, t.to, { ...extra, actor: user.username || user.role });
+      const s = await setStatus(sheetId, t.to, extra);
       setSheet(s);
       toast.success(`${s.reference || "Job"} is now ${STATUS_LABEL[normStatus(s.status)].toLowerCase()}`);
     } catch (e) {
       toast.error(`Could not change status: ${errMsg(e, "error")}`);
     }
-  }, [sheetId, user.username, user.role]);
+  }, [sheetId]);
 
   const goToField = useCallback((field: string) => {
     setPendingFocus(HEADER_FIELDS.has(field) ? field : "lines");
@@ -455,7 +455,7 @@ function SetupStep({ sheet, clients, locked, onPatch, onClient, onNext }: {
 }
 
 /* ── 2 · documents ───────────────────────────────────────────────────────── */
-type Upload = { id: number; name: string; state: "queued" | "extracting" | "done" | "failed"; note?: string };
+type Upload = { id: number; name: string; state: "queued" | "extracting" | "done" | "partial" | "failed"; note?: string };
 
 function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
   sheet: Sheet; locked: boolean; track: (fn: () => Promise<Sheet>) => Promise<Sheet>;
@@ -478,14 +478,18 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
       setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "extracting" } : x));
       try {
         let report: ChecklistReport | null = null;
-        const s = await track(async () => {
+        await track(async () => {
           const out = await uploadExtract(sheet.id, job.file);
           report = out.report;
           return out.sheet;
         });
-        const added = (s.lines || []).length;
         setLastReport(report);
-        setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "done", note: `${added} line${added === 1 ? "" : "s"} on the job` } : x));
+        const status = (report as ChecklistReport | null)?.status;
+        setUploads(u => u.map(x => x.id === job.id ? { ...x, ...(
+          status === "complete" ? { state: "done", note: "Read" }
+            : status === "duplicate" ? { state: "done", note: "Already on this job" }
+            : { state: "partial", note: "Read in part. Check the list below" }
+        ) as Pick<Upload, "state" | "note"> } : x));
       } catch (e) {
         setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "failed", note: errMsg(e, "Extraction failed") } : x));
       }
@@ -531,6 +535,7 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
                   <li key={u.id} className={`st-file is-${u.state}`}>
                     {u.state === "extracting" ? <Loader2 className="st-spin" aria-hidden="true" />
                       : u.state === "done" ? <Check aria-hidden="true" style={{ color: "var(--ok)" }} />
+                      : u.state === "partial" ? <AlertTriangle aria-hidden="true" style={{ color: "var(--warn)" }} />
                       : u.state === "failed" ? <X aria-hidden="true" style={{ color: "var(--crit)" }} />
                       : <FileText aria-hidden="true" style={{ color: "var(--ink-3)" }} />}
                     <span className="st-file__name">{u.name}</span>
@@ -580,7 +585,7 @@ function VerifyStep(p: {
   report: ChecklistReport | null; missing: Map<string, "needed" | "check">; onGo: (f: string) => void;
   onPatch: (x: Partial<Sheet>) => Promise<void>; onConcession: (x: Partial<Concession>) => Promise<void>;
   onClient: (id: string) => Promise<void>;
-  onPatchLine: (n: number, x: Partial<SheetLine>) => Promise<void>; onAddLine: () => Promise<void>; onDeleteLine: (n: number) => void;
+  onPatchLine: (line: SheetLine, x: Partial<SheetLine>) => Promise<void>; onAddLine: () => Promise<void>; onDeleteLine: (line: SheetLine) => void;
   onReload: () => Promise<void>; onNext: () => void;
 }) {
   const { sheet: s, refData: r, missing: m, onPatch } = p;

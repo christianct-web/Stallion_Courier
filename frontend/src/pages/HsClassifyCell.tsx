@@ -27,6 +27,7 @@ import {
 } from "@/services/courierApi";
 import { SheetLine } from "@/services/sheetApi";
 import { C as COURIER, ratePillStyle, thnConfidenceStyle } from "@/components/courier/tokens";
+import { ratesFor } from "@/components/stallion/model";
 import { MaintainTariffDialog } from "@/components/courier/MaintainTariffDialog";
 
 // Stallion trade-module palette (styles/stallion.css) for the popover, which is
@@ -75,7 +76,7 @@ export function HsClassifyCell({ line, onUpdate, onReload }: Props) {
 
   const [manualThn, setManualThn] = useState("");
   const [manualLookup, setManualLookup] = useState<{
-    description: string; exemption_class: string; duty_rate: number;
+    description: string; exemption_class: string; duty_rate: number; unknown: boolean; unconfirmed: boolean;
   } | null>(null);
 
   const [descQuery, setDescQuery] = useState("");
@@ -124,18 +125,23 @@ export function HsClassifyCell({ line, onUpdate, onReload }: Props) {
   const suggestions = fresh ?? [];
   const style = thnConfidenceStyle(liveConfidence);
 
+  const announce = (code: string, rates: { duty_pct?: number }) => {
+    if (rates.duty_pct === undefined) toast.warning(`HS code set to ${code}. The rate was not changed: check and enter the duty %.`);
+    else toast.success(`HS code set to ${code}`);
+  };
+
   // Apply a chosen suggestion: persist code + its duty/VAT onto the line.
   const applySuggestion = async (s: ThnSuggestion) => {
     setBusy(true);
+    const rates = ratesFor({ ...s, unknown: s.is_unknown, unconfirmed: s.tariff_needs_review });
     try {
       await onUpdate({
         hs_code: s.thn || s.code,
-        duty_pct: Math.round((s.duty_rate ?? 0) * 100),
-        vat_pct: s.exemption_class === "full_exempt" ? 0 : 12.5,
+        ...rates,
       });
       setLiveConfidence(s.confidence ?? null);
       setOpen(false);
-      toast.success(`HS code set to ${s.thn || s.code}`);
+      announce(s.thn || s.code, rates);
     } catch (e: any) {
       // The sheet's save handler has already shown its own error toast.
       if (!e?.reported) toast.error(e?.message || "Failed to set HS code");
@@ -152,6 +158,8 @@ export function HsClassifyCell({ line, onUpdate, onReload }: Props) {
         description: entry?.description ?? "(not in CET DB)",
         exemption_class: res.exemption_class,
         duty_rate: res.duty_rate,
+        unknown: res.is_unknown || !entry,
+        unconfirmed: Boolean(entry?.needsReview),
       });
     } catch (e: any) {
       toast.error(e?.message || "Lookup failed");
@@ -167,13 +175,12 @@ export function HsClassifyCell({ line, onUpdate, onReload }: Props) {
       // If we looked the code up we know its rate; otherwise just set the code.
       const patch: Partial<SheetLine> = { hs_code: t };
       if (manualLookup) {
-        patch.duty_pct = Math.round((manualLookup.duty_rate ?? 0) * 100);
-        patch.vat_pct = manualLookup.exemption_class === "full_exempt" ? 0 : 12.5;
+        Object.assign(patch, ratesFor(manualLookup));
       }
       await onUpdate(patch);
       setLiveConfidence(1); // manual = broker-confirmed
       setOpen(false);
-      toast.success(`HS code set to ${t}`);
+      announce(t, patch);
     } catch (e: any) {
       // The sheet's save handler has already shown its own error toast.
       if (!e?.reported) toast.error(e?.message || "Failed to set HS code");
@@ -376,9 +383,11 @@ export function HsClassifyCell({ line, onUpdate, onReload }: Props) {
             {manualLookup && (
               <div style={{ fontFamily: "'Instrument Sans', system-ui, sans-serif", fontSize: 11, color: C.inkMid, background: C.paperAlt, padding: "6px 8px", borderRadius: 3 }}>
                 <strong>{manualLookup.description}</strong> —{" "}
-                {manualLookup.exemption_class === "full_exempt" ? "Exempt"
+                {manualLookup.unknown ? "no rate in the tariff"
+                  : manualLookup.unconfirmed ? "the tariff's rate is not confirmed"
+                  : manualLookup.exemption_class === "full_exempt" ? "Exempt"
                   : manualLookup.exemption_class === "duty_free_only" ? "Duty-free"
-                  : `${Math.round(manualLookup.duty_rate * 100)}% duty`}
+                  : `${ratesFor(manualLookup).duty_pct}% duty`}
               </div>
             )}
           </div>

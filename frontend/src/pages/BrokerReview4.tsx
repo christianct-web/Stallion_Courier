@@ -12,6 +12,7 @@ import {
   STALLION_BASE_URL,
   openAuthenticatedDownload,
   type Client,
+  type HsResult,
 } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
 import { HelpBox, HelpTip, HelpHeading } from "@/components/HelpBox";
@@ -422,9 +423,10 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
   const ws = decl.worksheet || {};
   const cifTTD = typeof ws.cif_local === "number" ? ws.cif_local : 0;
   const totalAssessed = typeof ws.total_assessed === "number" ? ws.total_assessed : 0;
-  const custUserFee = typeof ws.customs_user_fee === "number" ? ws.customs_user_fee : 40;
+  const custUserFee = ws.customs_user_fee ?? ws.extra_fees_local ?? 40;
   const brokerageFeeNum = parseFloat(brokerageFee) || 0;
-  const grandTotal = totalAssessed + custUserFee + brokerageFeeNum;
+  // total_assessed already includes the user fee.
+  const grandTotal = (totalAssessed || custUserFee) + brokerageFeeNum;
 
   const rowStyle = { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "7px 0", borderBottom: `1px solid ${paperB}` };
   const labelStyle: React.CSSProperties = { fontFamily: "'Fraunces', serif", fontSize: 13, color: inkM };
@@ -500,7 +502,7 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
       <div style={{ background: paperAlt, border: `1px solid ${paperB}`, borderRadius: 6, padding: "14px 16px" }}>
         <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, letterSpacing: "0.1em", color: inkL, marginBottom: 10 }}>INVOICE SUMMARY</div>
         <div style={rowStyle}><span style={labelStyle}>CIF Value (TTD)</span><span style={valStyle}>{cifTTD ? `TT$ ${cifTTD.toLocaleString("en-TT", { minimumFractionDigits: 2 })}` : "—"}</span></div>
-        <div style={rowStyle}><span style={labelStyle}>Duty + Surcharge + VAT</span><span style={valStyle}>{totalAssessed ? `TT$ ${totalAssessed.toLocaleString("en-TT", { minimumFractionDigits: 2 })}` : "—"}</span></div>
+        <div style={rowStyle}><span style={labelStyle}>Duty + Surcharge + VAT</span><span style={valStyle}>{totalAssessed ? `TT$ ${(totalAssessed - custUserFee).toLocaleString("en-TT", { minimumFractionDigits: 2 })}` : "—"}</span></div>
         <div style={rowStyle}><span style={labelStyle}>Customs User Fee</span><span style={valStyle}>TT$ {custUserFee.toFixed(2)}</span></div>
         <div style={{ ...rowStyle, borderBottom: "none", paddingTop: 10 }}>
           <span style={{ ...labelStyle, fontWeight: 700, color: ink }}>Brokerage Fee</span>
@@ -583,6 +585,16 @@ function ReviewPanel({
   // Editable worksheet rate overrides (applied by HS lookup or manually)
   const [editWorksheet, setEditWorksheet] = useState<Record<string, number>>({});
   const wsRate = (key: string) => key in editWorksheet ? editWorksheet[key] : ((decl.worksheet ?? {})[key] ?? "");
+  const applyHsRates = (r: HsResult) => {
+    // Never fill in a rate the tariff doesn't confirm.
+    if (r.needsReview || typeof r.dutyPct !== "number") {
+      window.alert("The tariff has no confirmed rate for this code. The rates were not changed: check them by hand.");
+      return;
+    }
+    setEditWorksheet(p => ({
+      ...p, duty_rate_pct: r.dutyPct!, surcharge_rate_pct: r.surchargePct ?? 0, vat_rate_pct: r.vatPct ?? 12.5,
+    }));
+  };
   const setWsRate = (key: string, val: string) => setEditWorksheet(p => ({ ...p, [key]: Number(val) }));
 
   // Editable items — full mutable copy so add/remove/edit all work uniformly
@@ -829,12 +841,7 @@ function ReviewPanel({
                       setItemField(0, "hsCode", code);
                       setHsSearchIdx(null);
                       if (result) {
-                        setEditWorksheet(p => ({
-                          ...p,
-                          duty_rate_pct:      result.dutyPct      ?? p.duty_rate_pct      ?? 0,
-                          surcharge_rate_pct: result.surchargePct ?? p.surcharge_rate_pct ?? 0,
-                          vat_rate_pct:       result.vatPct       ?? p.vat_rate_pct       ?? 12.5,
-                        }));
+                        applyHsRates(result);
                       }
                     }}
                     onClose={() => setHsSearchIdx(null)}
@@ -989,12 +996,7 @@ function ReviewPanel({
                         setItemField(i, "hsCode", code);
                         setHsSearchIdx(null);
                         if (result) {
-                          setEditWorksheet(p => ({
-                            ...p,
-                            duty_rate_pct:      result.dutyPct      ?? p.duty_rate_pct      ?? 0,
-                            surcharge_rate_pct: result.surchargePct ?? p.surcharge_rate_pct ?? 0,
-                            vat_rate_pct:       result.vatPct       ?? p.vat_rate_pct       ?? 12.5,
-                          }));
+                          applyHsRates(result);
                         }
                       }}
                       onClose={() => setHsSearchIdx(null)}
