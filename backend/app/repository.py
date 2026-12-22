@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
-from sqlalchemy import Table, delete, func, insert, select, update as sql_update
+from sqlalchemy import Table, delete, func, insert, select, text, update as sql_update
 from sqlalchemy.exc import IntegrityError
 
 from .db import (
@@ -136,8 +136,32 @@ class Repository:
             f"upsert for id={record_id!r} did not converge after {_UPSERT_RETRIES} attempts"
         )
 
-    def delete(self, record_id: str) -> bool:
+    def insert_unique(self, record: Record, field: str) -> bool:
+        """Insert unless another record already has the same ``field`` value.
+
+        Returns False when one does. The check and the insert share one lock, so
+        two simultaneous creates can't both pass the check.
+        """
         with write_transaction() as conn:
+            if engine.dialect.name == "postgresql":
+                conn.execute(text(f"LOCK TABLE {self.table.name} IN SHARE ROW EXCLUSIVE MODE"))
+            rows = conn.execute(select(self.table.c.data)).all()
+            if any(row[0].get(field) == record[field] for row in rows):
+                return False
+            conn.execute(insert(self.table).values(id=str(record[self.id_field]), data=record, version=1))
+        return True
+
+    def delete(self, record_id: str, check: Optional[Callable[[Record], None]] = None) -> bool:
+        """Delete a record. ``check`` may raise to refuse, inside the transaction."""
+        with write_transaction() as conn:
+            if check is not None:
+                stmt = select(self.table.c.data).where(self.table.c.id == str(record_id))
+                if engine.dialect.name != "sqlite":
+                    stmt = stmt.with_for_update()
+                row = conn.execute(stmt).first()
+                if row is None:
+                    return False
+                check(dict(row[0]))
             result = conn.execute(
                 delete(self.table).where(self.table.c.id == str(record_id))
             )

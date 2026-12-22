@@ -14,13 +14,15 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .middleware_auth import SessionAuthMiddleware, assert_production_security, is_production
 from .backfill import run_backfill
 from .cleanup import cleanup_generated_files
 from .db import init_db
+from .services.upload_guard import MAX_REQUEST_BYTES
 from .routes.declarations import router as declarations_router
 from .routes.lookups import router as lookups_router
 from .routes.extract import router as extract_router
@@ -77,6 +79,17 @@ app = FastAPI(
     redoc_url=None if is_production() else "/redoc",
     openapi_url=None if is_production() else "/openapi.json",
 )
+
+@app.middleware("http")
+async def _limit_request_size(request: Request, call_next):
+    """Refuse an oversized body before it is read or spooled to disk."""
+    length = request.headers.get("content-length", "0")
+    # shortcut: a chunked body has no length and is only capped per file, set a
+    # body limit on the reverse proxy to close that.
+    if not length.isdigit() or int(length) > MAX_REQUEST_BYTES:
+        return JSONResponse({"detail": f"Uploads are limited to {MAX_REQUEST_BYTES // 1024 // 1024} MB in total."}, 413)
+    return await call_next(request)
+
 
 # CORS — production REQUIRES an explicit origin list (enforced above).
 # Credentials are only allowed alongside explicit origins; wildcard+credentials

@@ -22,20 +22,23 @@ Endpoints:
 """
 from __future__ import annotations
 
-from typing import Any, Dict
+import hashlib
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi import APIRouter, Header, HTTPException, Request, UploadFile, File
 from fastapi.responses import Response
 
 from ..services import sheet_service
 from ..services import tariff_service
 from ..services import declaration_service
 from ..services import checklist_service
-from ..auth import current_user
-from .extract import _extract_with_claude, _fallback_extract
+from ..auth import current_user, request_user
+from .extract import _extract_with_claude, _fallback_extract, read_uploads, run_extraction
 from .reference_data import REFERENCE
 
 router = APIRouter(prefix="/sheets", tags=["sheets"])
+
+_BROKER_STATUSES = {"approved", "correction", "submitted", "receipted"}
 
 
 def _manual() -> Dict[str, Any]:
@@ -61,8 +64,13 @@ def sheets_list():
 
 
 @router.post("")
-def sheets_create(req: Dict[str, Any] | None = None):
-    return sheet_service.create_sheet(req or {}, source=_manual())
+def sheets_create(req: Dict[str, Any] | None = None, idempotency_key: Optional[str] = Header(None)):
+    # The same key gives the same id, so a retried create returns the first job.
+    sheet_id = None
+    if idempotency_key:
+        user = current_user()
+        sheet_id = hashlib.sha256(f"{user.username if user else ''}:{idempotency_key}".encode()).hexdigest()[:24]
+    return sheet_service.create_sheet(req or {}, source=_manual(), sheet_id=sheet_id)
 
 
 @router.get("/{sheet_id}")
@@ -89,14 +97,18 @@ def sheets_delete(sheet_id: str):
 
 
 @router.post("/{sheet_id}/status")
-def sheets_set_status(sheet_id: str, req: Dict[str, Any]):
+def sheets_set_status(sheet_id: str, req: Dict[str, Any], request: Request):
     new_status = (req or {}).get("status", "")
     if not new_status:
         raise HTTPException(400, "status required")
+    # Who did it, and whether they may, come from the session, never the body.
+    user = request_user(request)
+    if new_status in _BROKER_STATUSES and user.role not in {"broker", "admin"}:
+        raise HTTPException(403, "Only a broker or administrator can do this")
     try:
         s = sheet_service.set_status(
             sheet_id, new_status,
-            actor=req.get("actor", "broker"),
+            actor=user.name,
             notes=req.get("notes", ""),
             receipt_number=req.get("receipt_number", ""),
         )
@@ -112,10 +124,7 @@ def sheets_recompute(sheet_id: str):
     s = sheet_service.get_sheet(sheet_id)
     if not s:
         raise HTTPException(404, "Sheet not found")
-    sheet_service.recompute(s)
-    # persist the recompute
-    sheet_service.update_header(sheet_id, {})
-    return sheet_service.get_sheet(sheet_id)
+    return sheet_service.update_header(sheet_id, {})
 
 
 # ── line ops ─────────────────────────────────────────────────────────────────
@@ -132,16 +141,16 @@ def lines_add(sheet_id: str, req: Dict[str, Any] | None = None):
 
 
 @router.patch("/{sheet_id}/lines/{line_no}")
-def lines_update(sheet_id: str, line_no: int, req: Dict[str, Any]):
-    s = sheet_service.update_line(sheet_id, line_no, req, source=_manual())
+def lines_update(sheet_id: str, line_no: int, req: Dict[str, Any], line_id: Optional[str] = None):
+    s = sheet_service.update_line(sheet_id, line_no, req, source=_manual(), line_id=line_id)
     if not s:
         raise HTTPException(404, "Sheet or line not found")
     return s
 
 
 @router.delete("/{sheet_id}/lines/{line_no}")
-def lines_delete(sheet_id: str, line_no: int):
-    s = sheet_service.delete_line(sheet_id, line_no)
+def lines_delete(sheet_id: str, line_no: int, line_id: Optional[str] = None):
+    s = sheet_service.delete_line(sheet_id, line_no, line_id=line_id)
     if not s:
         raise HTTPException(404, "Sheet or line not found")
     return s
@@ -171,61 +180,41 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
     if not s:
         raise HTTPException(404, "Sheet not found")
 
-    try:
-        parsed = await _extract_with_claude([file])
-    except Exception:
-        parsed = _fallback_extract(file)
-        # The text fallback never reads a currency (it always says USD) and
-        # reports 0 when it finds no amount. Neither is something the document
-        # said, so neither is written or attributed to it.
-        parsed.pop("currency", None)
-        if not parsed.get("invoiceValueForeign"):
-            parsed.pop("invoiceValueForeign", None)
+    sheet_service.assert_editable(s)
+    [doc] = await read_uploads([file])
+    if sheet_service.document_already_read(s, doc.sha256):
+        return _already_read(s, doc.name)
 
-    doc = {"source": "extracted", "doc": file.filename or "document"}
+    # Looked up here, not bound at import, so tests can stand in for the AI.
+    parsed = await run_extraction([doc], ai=_extract_with_claude, scan=_fallback_extract)
 
-    def _sources(found: Dict[str, bool]) -> Dict[str, Dict[str, Any]]:
-        # Only fields the document actually carried; fallbacks stay unattributed.
-        return {k: doc for k, ok in found.items() if ok}
+    def _line(values: Dict[str, Any]) -> Dict[str, Any]:
+        # Only what the document carried is attributed to it; the rest are blanks.
+        found = {k: v for k, v in values.items() if _given(v)}
+        return {"values": found, "found": list(found)}
 
-    line_items = parsed.get("lineItems") or []
+    line_items = parsed["lineItems"]
     if line_items:
-        for li in line_items:
-            payload = {
-                "description": li.get("description") or "",
-                "hs_code": li.get("hsCode") or "",
-                "exworks_usd": li.get("lineTotal") or li.get("unitPrice") or 0,
-                "country_of_origin": li.get("countryOfOrigin") or parsed.get("countryOfOrigin") or "",
-                "gross_kg": li.get("grossKg") or li.get("grossWeightKg") or 0,
-                "net_kg": li.get("netKg") or li.get("netWeightKg") or 0,
-            }
-            if li.get("quantity") not in (None, ""):
-                payload["supplementary_qty"] = li.get("quantity")
-            sheet_service.add_line(sheet_id, payload, sources=_sources({
-                "description": _given(li.get("description")),
-                "hs_code": _given(li.get("hsCode")),
-                "exworks_usd": _given(li.get("lineTotal")) or _given(li.get("unitPrice")),
-                "country_of_origin": _given(li.get("countryOfOrigin")) or _given(parsed.get("countryOfOrigin")),
-                "gross_kg": _given(li.get("grossKg")) or _given(li.get("grossWeightKg")),
-                "net_kg": _given(li.get("netKg")) or _given(li.get("netWeightKg")),
-                "supplementary_qty": _given(li.get("quantity")),
-            }))
+        lines = [_line({
+            "description": li.get("description"),
+            "hs_code": li.get("hsCode"),
+            "exworks_usd": li.get("lineTotal"),
+            "country_of_origin": li.get("countryOfOrigin") or parsed.get("countryOfOrigin"),
+            "gross_kg": li.get("grossKg"),
+            "net_kg": li.get("netKg"),
+            "supplementary_qty": li.get("quantity"),
+        }) for li in line_items]
+    elif any(parsed.get(k) for k in ("description", "hsCode", "invoiceValueForeign")):
+        lines = [_line({
+            "description": parsed.get("description"),
+            "hs_code": parsed.get("hsCode"),
+            "exworks_usd": parsed.get("invoiceValueForeign"),
+            "country_of_origin": parsed.get("countryOfOrigin"),
+            "gross_kg": parsed.get("grossWeightKg"),
+            "net_kg": parsed.get("netWeightKg"),
+        })]
     else:
-        sheet_service.add_line(sheet_id, {
-            "description": parsed.get("description", ""),
-            "hs_code": parsed.get("hsCode", ""),
-            "exworks_usd": parsed.get("invoiceValueForeign", 0),
-            "country_of_origin": parsed.get("countryOfOrigin") or "",
-            "gross_kg": parsed.get("grossKg") or parsed.get("grossWeightKg") or 0,
-            "net_kg": parsed.get("netKg") or parsed.get("netWeightKg") or 0,
-        }, sources=_sources({
-            "description": _given(parsed.get("description")),
-            "hs_code": _given(parsed.get("hsCode")),
-            "exworks_usd": _given(parsed.get("invoiceValueForeign")),
-            "country_of_origin": _given(parsed.get("countryOfOrigin")),
-            "gross_kg": _given(parsed.get("grossKg")) or _given(parsed.get("grossWeightKg")),
-            "net_kg": _given(parsed.get("netKg")) or _given(parsed.get("netWeightKg")),
-        }))
+        lines = []  # a transport document: header fields only, no goods line
 
     # Only write what this document actually yielded. A job can take several
     # documents (invoice, then BL), so a field the current one doesn't carry
@@ -249,22 +238,45 @@ async def extract_to_sheet(sheet_id: str, file: UploadFile = File(...)):
         "invoice_no": _first("invoiceNumber"),
         "invoice_date": _first("invoiceDate"),
         "currency": _first("currency"),
-        "mode_of_transport": _first("modeOfTransport"),
         "export_country_code": _first("exportCountryCode", "countryOfExport"),
         "freight_usd": _first("freightCharges"),
     }
-    patch = {k: v for k, v in extracted.items() if v is not None}
-    # The job reference is entered by the clerk when the job is opened; the
-    # invoice number only stands in for it when no reference was given.
-    if not (s.get("reference") or "").strip() and patch.get("invoice_no"):
-        patch["reference"] = patch["invoice_no"]
-    sheet_service.update_header(sheet_id, patch, source=doc)
+    header = {k: v for k, v in extracted.items() if v is not None}
+    had_lines = len(s.get("lines") or [])
+    updated, duplicate, conflicts = sheet_service.apply_extraction(
+        sheet_id, name=doc.name, sha256=doc.sha256, lines=lines, header=header)
+    if not updated:
+        raise HTTPException(404, "Sheet not found")
+    if duplicate:  # a second upload of the file finished first
+        return _already_read(updated, doc.name)
+
+    for c in conflicts:
+        parsed["problems"].append({
+            "field": c["field"], "status": "review", "severity": "warn",
+            "label": f"This document disagrees on {c['field'].replace('_', ' ')}",
+            "detail": f"The job had “{c['current']}”; the document says “{c['document']}”. "
+                      + ("The entered value was kept." if c["kept"] else "The document's value is now used."),
+        })
+    if had_lines and lines:
+        parsed["problems"].append({
+            "field": "lines", "status": "review", "severity": "warn",
+            "label": f"{len(lines)} line{'' if len(lines) == 1 else 's'} added to the {had_lines} already on the job",
+            "detail": "Check the same goods aren't listed twice, for example from an invoice and its packing list.",
+        })
 
     # Build the post-extraction checklist from the raw parsed object (which
     # carries confidence, the model's notes, and which fields came back null)
     # so the UI can show "what we extracted vs. what needs a human".
-    report = checklist_service.build_extraction_report(parsed)
-    return {"sheet": sheet_service.get_sheet(sheet_id), "report": report}
+    return {"sheet": updated, "report": checklist_service.build_extraction_report(parsed)}
+
+
+def _already_read(sheet: Dict[str, Any], name: str) -> Dict[str, Any]:
+    return {"sheet": sheet, "report": {
+        "items": [{"field": "extraction", "label": f"{name} is already on this job", "status": "review",
+                   "severity": "info", "detail": "Nothing was added. To read it again, delete its lines first."}],
+        "counts": {"critical": 0, "warn": 0, "ok": 0, "total": 1},
+        "ready": True, "status": "duplicate", "confidence": None,
+    }}
 
 
 @router.get("/{sheet_id}/presubmission")

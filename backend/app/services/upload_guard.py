@@ -1,0 +1,143 @@
+"""One gate for every uploaded file: size, real type, page count, readability.
+
+The type comes from the file's own bytes, never from its name or the
+browser's content type. Anything refused raises UploadRejected with a message
+the person who uploaded it can act on.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import subprocess
+import sys
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import HTTPException, UploadFile
+
+MB = 1024 * 1024
+MAX_FILE_BYTES = 15 * MB
+MAX_FILES = 10
+MAX_PDF_PAGES = 50
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_IMAGE_SIDE = 2000          # the model scales larger images down anyway
+MAX_TEXT_CHARS = 200_000
+MAX_XLSX_XML_BYTES = 10 * MB   # openpyxl needs roughly 50x this in memory
+PDF_PROBE_SECONDS = 25
+# Whole request, all files plus form overhead. Checked before the body is read.
+# base64 adds a third, and the Claude API takes at most 32 MB per request.
+MAX_REQUEST_BYTES = 22 * MB
+
+_PROBE = Path(__file__).with_name("pdf_probe.py")
+
+
+class UploadRejected(HTTPException):
+    def __init__(self, message: str, status_code: int = 422):
+        super().__init__(status_code=status_code, detail=message)
+
+
+@dataclass(frozen=True)
+class Document:
+    name: str
+    kind: str            # "pdf" | "image" | "text"
+    data: bytes          # as sent to the model (images are re-encoded)
+    media_type: str
+    text: str            # text layer, "" for images and scans
+    sha256: str          # of the bytes as uploaded
+
+
+def _display_name(upload: UploadFile) -> str:
+    return re.sub(r"[^\w .()\-]", "_", upload.filename or "")[-100:].strip() or "document"
+
+
+def _read(upload: UploadFile) -> tuple[str, bytes]:
+    name = _display_name(upload)
+    upload.file.seek(0)
+    raw = upload.file.read(MAX_FILE_BYTES + 1)
+    if not raw:
+        raise UploadRejected(f"{name} is empty.")
+    if len(raw) > MAX_FILE_BYTES:
+        raise UploadRejected(f"{name} is larger than {MAX_FILE_BYTES // MB} MB.", 413)
+    return name, raw
+
+
+def _probe_pdf(name: str, raw: bytes) -> str:
+    """Return the PDF's text layer, or refuse the file."""
+    unreadable = f"{name} is damaged or not a readable PDF. Open it, save a fresh copy and upload that."
+    try:
+        out = subprocess.run(
+            [sys.executable, "-I", str(_PROBE), str(MAX_PDF_PAGES)],
+            input=raw, capture_output=True, timeout=PDF_PROBE_SECONDS,
+        )
+        info = json.loads(out.stdout) if out.returncode == 0 else None
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        info = None
+    if info is None:
+        raise UploadRejected(unreadable)
+    if info["encrypted"]:
+        raise UploadRejected(f"{name} is password-protected or encrypted. Upload an unprotected copy.")
+    if info["pages"] < 1:
+        raise UploadRejected(unreadable)
+    if info["pages"] > MAX_PDF_PAGES:
+        raise UploadRejected(f"{name} has {info['pages']} pages; the limit is {MAX_PDF_PAGES}. "
+                             "Upload only the invoice and transport pages.")
+    return info["text"].strip()
+
+
+def _clean_image(name: str, raw: bytes) -> bytes:
+    from PIL import Image, ImageOps
+
+    try:
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as img:
+            if img.width * img.height > MAX_IMAGE_PIXELS:
+                raise UploadRejected(f"{name} has too many pixels. Upload a smaller photo or scan.")
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+            out = io.BytesIO()
+            img.save(out, "JPEG", quality=90)
+            return out.getvalue()
+    except UploadRejected:
+        raise
+    except Exception as exc:
+        raise UploadRejected(f"{name} is damaged or not a readable image.") from exc
+
+
+def read_document(upload: UploadFile) -> Document:
+    """Validate an uploaded invoice, BL or AWB. Blocking: call it off the event loop."""
+    name, raw = _read(upload)
+    sha = hashlib.sha256(raw).hexdigest()
+    if raw[:1024].lstrip().startswith(b"%PDF-"):
+        return Document(name, "pdf", raw, "application/pdf", _probe_pdf(name, raw), sha)
+    if raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+        return Document(name, "image", _clean_image(name, raw), "image/jpeg", "", sha)
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = "\x00"
+    if "\x00" in text or not text.strip():
+        raise UploadRejected(f"{name} is not a PDF, PNG or JPG.", 415)
+    if len(text) > MAX_TEXT_CHARS:
+        raise UploadRejected(f"{name} is too long to read as one document.", 413)
+    return Document(name, "text", raw, "text/plain", text, sha)
+
+
+def read_workbook(upload: UploadFile) -> bytes:
+    """Validate an uploaded .xlsx without expanding it."""
+    name, raw = _read(upload)
+    not_xlsx = f"{name} is not a readable .xlsx workbook."
+    if not raw.startswith(b"PK\x03\x04"):
+        raise UploadRejected(not_xlsx, 415)
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            members = zf.infolist()
+    except zipfile.BadZipFile as exc:
+        raise UploadRejected(not_xlsx) from exc
+    if any(m.flag_bits & 0x1 for m in members):
+        raise UploadRejected(f"{name} is password-protected. Upload an unprotected copy.")
+    # zipfile never yields more than a member's declared size, so this bounds the parse.
+    if sum(m.file_size for m in members if m.filename.endswith((".xml", ".rels"))) > MAX_XLSX_XML_BYTES:
+        raise UploadRejected(f"{name} expands to far more data than a manifest worksheet holds.", 413)
+    return raw

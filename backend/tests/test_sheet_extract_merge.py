@@ -6,6 +6,8 @@ fields that document yielded.
 """
 from __future__ import annotations
 
+from itertools import count
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -25,10 +27,14 @@ def _client(monkeypatch, parsed_docs):
     return TestClient(app)
 
 
+_doc_no = count(1)
+
+
 def _upload(client, sheet_id):
+    # A different document each time: the same file twice is not read twice.
     return client.post(
         f"/sheets/{sheet_id}/extract",
-        files={"file": ("doc.pdf", b"%PDF-1.4", "application/pdf")},
+        files={"file": ("doc.pdf", f"document {next(_doc_no)}".encode(), "application/pdf")},
     )
 
 
@@ -253,7 +259,7 @@ def test_fallback_defaults_are_neither_written_nor_attributed(monkeypatch):
     assert out["currency"] == "EUR"
     assert out["field_sources"]["currency"] == before          # provenance untouched
     assert out["field_sources"]["invoice_no"]["source"] == "extracted"
-    assert "exworks_usd" not in out["lines"][0]["field_sources"]  # 0 was "not found"
+    assert out["lines"] == []                                  # nothing about goods was found
 
 
 # ── values supplied on creation are a person's choice ───────────────────────

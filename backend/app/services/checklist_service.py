@@ -120,6 +120,14 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
     """
     items: List[Dict[str, Any]] = []
 
+    if parsed.get("readFailure"):
+        items.append({
+            "field": "extraction", "label": "This document was not read properly",
+            "status": "review", "severity": "critical",
+            "detail": f"{parsed['readFailure']} Only a basic text scan was used. "
+                      "Check every field against the document, or upload it again.",
+        })
+
     # Map the extractor's camelCase keys to our labels + severity.
     extracted_critical = [
         ("consigneeName", "Consignee"),
@@ -165,6 +173,9 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
         "detail": "" if lines else "No line items found — add at least one.",
     })
 
+    # Values that were there but unusable, and lines that don't add up.
+    items.extend(parsed.get("problems") or [])
+
     # Model's own attention notes.
     for note in parsed.get("notes") or []:
         if isinstance(note, str) and note.strip():
@@ -179,7 +190,10 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
     ) + " " + str(parsed.get("description") or "")
     items.extend(_scan_risk(desc_blob))
 
-    return _summarise(items, confidence=parsed.get("confidence"))
+    report = _summarise(items, confidence=parsed.get("confidence"))
+    # "complete" only when the AI read it and nothing critical is outstanding.
+    report["status"] = "complete" if report["ready"] else "partial"
+    return report
 
 
 def build_presubmission_report(sheet: Dict[str, Any]) -> Dict[str, Any]:
@@ -249,6 +263,16 @@ def build_presubmission_report(sheet: Dict[str, Any]) -> Dict[str, Any]:
             items.append({
                 "field": "cpc", "label": "Effects lines disagree on CPC",
                 "status": "missing", "severity": "critical", "detail": msg[0].upper() + msg[1:] + ".",
+            })
+
+        # Duty rates against the local tariff. A rate nobody chose blocks; one a
+        # person chose is their call, so it is only pointed out.
+        from .sheet_service import tariff_flags
+        for flag in tariff_flags(sheet):
+            items.append({
+                "field": "duty_pct", "label": f"Line {flag['line_no']}: check the duty rate",
+                "status": "review", "severity": "warn" if flag["chosen"] else "critical",
+                "detail": flag["message"],
             })
 
         zero_val = [l for l in lines if not _present(l.get("exworks_usd"))]
