@@ -3,20 +3,25 @@ Stallion Document Extraction (Claude API), HS code search, and permit lookup.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
-import io
+import hashlib
 import json
 import logging
 import os
 import re
 import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import anthropic
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Header, HTTPException, UploadFile, File, Form
+from sqlalchemy.exc import IntegrityError
 
+from ..auth import current_user
 from ..repository import declarations_repo
+from ..services.checklist_service import build_extraction_report
+from ..services.upload_guard import MAX_FILES, Document, UploadRejected, read_document
 from ..store_clients import load_clients
 
 router = APIRouter(tags=["extraction"])
@@ -138,16 +143,6 @@ Rules:
 
 # ─── Claude extraction helpers ────────────────────────────────────────────────
 
-def _read_file_bytes(upload: UploadFile) -> bytes:
-    upload.file.seek(0)
-    return upload.file.read() or b""
-
-
-def _is_pdf(upload: UploadFile) -> bool:
-    name = (upload.filename or "").lower()
-    return name.endswith(".pdf")
-
-
 def _safe_parse_extraction_json(raw_text: str) -> Dict[str, Any]:
     """Parse Claude output robustly, recovering JSON object when wrapped in prose."""
     t = (raw_text or "").strip()
@@ -187,100 +182,72 @@ def _safe_parse_extraction_json(raw_text: str) -> Dict[str, Any]:
     raise json.JSONDecodeError("Could not parse extraction JSON object", t, 0)
 
 
-async def _extract_with_claude(files: List[UploadFile]) -> Dict[str, Any]:
+async def _extract_with_claude(docs: List[Document]) -> Dict[str, Any]:
     """
-    Send one or more documents to Claude API for extraction.
-    Supports PDF (as base64 document) and plain text fallback.
+    Send one or more validated documents to Claude API for extraction:
+    a PDF as a base64 document, anything else as plain text.
     Returns a single merged extraction dict.
     """
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         raise ValueError("ANTHROPIC_API_KEY not configured")
 
-    client = anthropic.Anthropic(api_key=api_key)
-
     content: List[Dict[str, Any]] = []
 
-    for f in files:
-        raw = _read_file_bytes(f)
-        fname = f.filename or "document"
-
-        if _is_pdf(f) and raw:
-            b64 = base64.standard_b64encode(raw).decode("utf-8")
+    for d in docs:
+        if d.kind == "pdf":
             content.append({
                 "type": "document",
                 "source": {
                     "type": "base64",
                     "media_type": "application/pdf",
-                    "data": b64,
+                    "data": base64.standard_b64encode(d.data).decode("ascii"),
                 },
-                "title": fname,
+                "title": d.name,
             })
         else:
-            try:
-                text = raw.decode("utf-8", errors="ignore")
-            except Exception:
-                text = ""
-            if text.strip():
-                content.append({
-                    "type": "text",
-                    "text": f"[Document: {fname}]\n{text}",
-                })
-
-    if not content:
-        raise ValueError("No readable content in uploaded files")
+            content.append({
+                "type": "text",
+                "text": f"[Document: {d.name}]\n{d.text}",
+            })
 
     content.append({
         "type": "text",
         "text": "Extract all customs declaration fields from the document(s) above. Return the JSON object as instructed.",
     })
 
-    # Try once, then a strict JSON retry if model returns prose.
-    for attempt in (1, 2):
-        response = client.messages.create(
-            model="claude-sonnet-4-6",
-            max_tokens=2048,
-            system=EXTRACTION_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": content}],
-        )
-
-        raw_text = response.content[0].text.strip()
-
-        try:
-            return _safe_parse_extraction_json(raw_text)
-        except json.JSONDecodeError as exc:
-            logger.error(
-                "Claude returned unparseable JSON for extraction (attempt %s). raw_text=%s error=%s",
-                attempt,
-                raw_text[:500],
-                str(exc),
+    # Async, so one slow read doesn't hold up everyone else's requests.
+    async with anthropic.AsyncAnthropic(api_key=api_key) as client:
+        # Try once, then a strict JSON retry if model returns prose.
+        for attempt in (1, 2):
+            response = await client.messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=2048,
+                system=EXTRACTION_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": content}],
             )
-            if attempt == 1:
+
+            raw_text = response.content[0].text.strip()
+
+            try:
+                return _safe_parse_extraction_json(raw_text)
+            except json.JSONDecodeError:
+                # Length only: the text can hold client names and values.
+                logger.error("Claude returned unparseable JSON for extraction (attempt %s, %s chars)", attempt, len(raw_text))
+                if attempt == 2:
+                    raise
                 # Force strict response on retry
                 content.append({
                     "type": "text",
                     "text": "RETRY INSTRUCTION: Return ONLY a valid JSON object. No prose, no analysis, no markdown fences.",
                 })
-                continue
-            raise
 
     raise ValueError("Extraction failed")
 
 
-def _fallback_extract(upload: UploadFile) -> Dict[str, Any]:
+def _fallback_extract(doc: Document) -> Dict[str, Any]:
     """Regex-based fallback for when Claude API is unavailable."""
-    raw = _read_file_bytes(upload)
-    text = ""
-    try:
-        from pypdf import PdfReader
-        reader = PdfReader(io.BytesIO(raw))
-        text = "\n".join((p.extract_text() or "") for p in reader.pages)
-    except Exception:
-        try:
-            text = raw.decode("utf-8", errors="ignore")
-        except Exception:
-            text = ""
-
+    text = doc.text
     upper = text.upper()
 
     def _first(pattern: str, src: str = text) -> str:
@@ -489,9 +456,8 @@ def _is_extraction_usable(ex: Dict[str, Any]) -> bool:
     return critical_hits >= 2
 
 
-def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str], now: str) -> Dict[str, Any]:
+def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str], now: str, dec_id: str) -> Dict[str, Any]:
     """Convert a Claude extraction dict into a full declaration record for storage."""
-    dec_id = f"EXT-{uuid.uuid4().hex[:8].upper()}"
     val = ex.get("invoiceValueForeign") or 0
     try:
         val = float(val)
@@ -573,10 +539,17 @@ def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str
         for idx, it in enumerate(items):
             it["packageCount"] = total_pkg if idx == 0 else 0
 
+    # Only a clean read goes to the review queue. Anything else starts as a draft that
+    # says what to check, until a person sends it on.
+    report = build_extraction_report(as_read(ex))
+    problems = [{"label": i["label"], "detail": i["detail"]}
+                for i in report["items"] if i["severity"] == "critical" and i["status"] != "ok"]
+
     return {
         "id": dec_id,
-        "reference_number": dec_id,
-        "status": "pending_review",
+        "reference_number": dec_id[:12],
+        "status": "pending_review" if report["status"] == "complete" else "draft",
+        "extraction": {"status": report["status"], "problems": problems},
         "declaration_type": dec_type,
         "updated_at": now,
         "created_at": now,
@@ -585,7 +558,7 @@ def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str
         "extraction_notes": ex.get("notes") or [],
         "client_id": client_id,
         "header": {
-            "declarationRef": dec_id,
+            "declarationRef": dec_id[:12],
             "port": port_code,
             "term": term_code,
             "modeOfTransport": mode_code,
@@ -630,56 +603,95 @@ def _build_declaration_record(ex: Dict[str, Any], mode: str, filenames: List[str
     }
 
 
+async def read_uploads(files: List[UploadFile]) -> List[Document]:
+    if len(files) > MAX_FILES:
+        raise UploadRejected(f"Upload at most {MAX_FILES} files at a time.", 413)
+    return [await asyncio.to_thread(read_document, f) for f in files]
+
+
+async def run_extraction(docs: List[Document], ai=_extract_with_claude, scan=_fallback_extract) -> Dict[str, Any]:
+    """Read documents with the AI, or a basic text scan if that fails, and say
+    which it was: `readFailure` is set on a scan. The values are left as they came."""
+    try:
+        ex = {**await ai(docs), "readFailure": None}
+    except Exception as exc:
+        # The type only: an API error can quote the document.
+        logger.warning("AI extraction failed (%s); using the text scan", type(exc).__name__)
+        ex = {}
+        for d in docs:
+            for k, v in (await asyncio.to_thread(scan, d)).items():
+                if k not in ex or (k != "notes" and not ex[k] and v):
+                    ex[k] = v
+        ex["readFailure"] = "The AI reader gave no usable answer."
+    try:
+        json.dumps(ex, allow_nan=False)  # NaN can be stored but never read back
+    except ValueError as exc:
+        raise unusable_answer(docs) from exc
+    return ex
+
+
+def as_read(ex: Dict[str, Any]) -> Dict[str, Any]:
+    """The read without what the text scan makes up: it always says USD, and
+    reports 0 when it finds no amount. Neither is something the document said."""
+    if not ex["readFailure"]:
+        return ex
+    return {k: v for k, v in ex.items() if k != "currency" and (k != "invoiceValueForeign" or v)}
+
+
+def unusable_answer(docs: List[Document]) -> UploadRejected:
+    return UploadRejected(f"The reader's answer for {', '.join(d.name for d in docs)} could not be used. "
+                          "Nothing was saved. Try again, or enter the details by hand.")
+
+
+def _upload_id(key: Optional[str], index: int, docs: List[Document], mode: str) -> str:
+    """A retry carries the key of the first attempt and finds its result. Without
+    a key every upload is its own: two shipments can have identical paperwork."""
+    if not key:
+        return f"EXT-{uuid.uuid4().hex[:12].upper()}"
+    user = current_user()
+    parts = [user.username if user else "", key, mode, str(index), *(d.sha256 for d in docs)]
+    return f"EXT-{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:12].upper()}"
+
+
 @router.post("/extract/documents")
-async def extract_documents(files: list[UploadFile] = File(...), mode: str = Form("batch")):
+async def extract_documents(files: list[UploadFile] = File(...), mode: str = Form("batch"),
+                            idempotency_key: Optional[str] = Header(None)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded")
 
     now = datetime.utcnow().isoformat() + "Z"
-    filenames = [f.filename or "document" for f in files]
-    declarations_payload: List[Dict[str, Any]] = []
+    docs = await read_uploads(files)
+    groups = [docs] if mode == "batch" else [[d] for d in docs]
 
-    if mode == "batch":
-        try:
-            ex = await _extract_with_claude(files)
-        except Exception as e:
-            logger.warning("Claude extraction failed, falling back to regex: %s", str(e))
-            extractions = [_fallback_extract(f) for f in files]
-            ex = extractions[0].copy()
-            for other in extractions[1:]:
-                for k, v in other.items():
-                    if k == "notes":
-                        continue
-                    if not ex.get(k) and v:
-                        ex[k] = v
-
+    # Read everything before saving anything: one bad file must not leave half a batch.
+    pending: List[Dict[str, Any]] = []
+    for index, group in enumerate(groups):
+        dec_id = _upload_id(idempotency_key, index, group, mode)
+        existing = declarations_repo.get(dec_id)
+        if existing is not None:
+            pending.append(existing)
+            continue
+        # Looked up here, not bound at import, so tests can stand in for the AI.
+        ex = await run_extraction(group, ai=_extract_with_claude, scan=_fallback_extract)
         if not _is_extraction_usable(ex):
             raise HTTPException(
                 status_code=422,
-                detail="Extraction output was unusable (missing critical fields). Please retry extraction or upload clearer documents.",
+                detail=f"Too little could be read from {', '.join(d.name for d in group)} (missing critical fields). "
+                       "Nothing was saved. Please retry extraction or upload clearer documents.",
             )
+        try:
+            pending.append(_build_declaration_record(ex, mode, [d.name for d in group], now, dec_id))
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise unusable_answer(group) from exc
 
-        declarations_payload.append(_build_declaration_record(ex, mode, filenames, now))
-    else:
-        for f in files:
-            try:
-                ex = await _extract_with_claude([f])
-            except Exception as e:
-                logger.warning("Claude extraction failed for %s: %s", f.filename, str(e))
-                ex = _fallback_extract(f)
-            if not _is_extraction_usable(ex):
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Extraction output for {f.filename or 'document'} was unusable (missing critical fields).",
-                )
-            declarations_payload.append(
-                _build_declaration_record(ex, mode, [f.filename or "document"], now)
-            )
-
-    # Each freshly-extracted record has a unique id; insert them individually so
-    # a concurrent write elsewhere can't clobber the batch (whole-list rewrite).
-    for record in declarations_payload:
-        declarations_repo.insert(record)
+    declarations_payload: List[Dict[str, Any]] = []
+    for record in pending:
+        try:
+            if declarations_repo.get(record["id"]) is None:
+                declarations_repo.insert(record)
+        except IntegrityError:
+            pass  # a simultaneous retry of this upload saved it first
+        declarations_payload.append(declarations_repo.get(record["id"]) or record)
 
     return {
         "status": "ok",
@@ -693,7 +705,8 @@ async def extract_documents(files: list[UploadFile] = File(...), mode: str = For
             "currency": d["header"].get("currency", "USD"),
             "confidence": d.get("confidence", 0),
             "notes": d.get("extraction_notes", []),
-            "status": d.get("status", "pending_review"),
+            "status": d.get("status", "draft"),
+            "extraction": d.get("extraction"),
             "certificates": d.get("certificates", []),
             "permitFlags": d.get("permit_flags", []),
             "containerNumber": (d.get("containers") or [{}])[0].get("containerNumber", ""),

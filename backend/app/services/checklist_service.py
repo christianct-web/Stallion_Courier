@@ -31,6 +31,7 @@ Severity vs status:
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 
 
@@ -110,6 +111,12 @@ def _scan_risk(text: str) -> List[Dict[str, str]]:
     return out
 
 
+# The reader says in its notes when it could not see part of a document.
+_UNREADABLE = re.compile(
+    r"unread|illegib|not (?:legible|readable)|blurr|cut off|truncat|missing pages?|pages? (?:\w+ ){0,3}missing"
+    r"|can ?not (?:be )?read|could not (?:be )?read|(?:can|could)n['’]t (?:be )?read|too (?:faint|dark)", re.I)
+
+
 def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
     """
     Build the post-extraction checklist from the raw Claude extraction object.
@@ -119,6 +126,14 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
     extracted descriptions.
     """
     items: List[Dict[str, Any]] = []
+
+    if parsed.get("readFailure"):
+        items.append({
+            "field": "extraction", "label": "This document was not read properly",
+            "status": "review", "severity": "critical",
+            "detail": f"{parsed['readFailure']} Only a basic text scan was used. "
+                      "Check every field against the document, or upload it again.",
+        })
 
     # Map the extractor's camelCase keys to our labels + severity.
     extracted_critical = [
@@ -165,6 +180,12 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
         "detail": "" if lines else "No line items found — add at least one.",
     })
 
+    # A page nobody could read may hold lines, so the read is not complete.
+    items.extend({
+        "field": "unreadable", "label": "Part of the document could not be read",
+        "status": "review", "severity": "critical", "detail": note.strip(),
+    } for note in parsed.get("notes") or [] if isinstance(note, str) and _UNREADABLE.search(note))
+
     # Model's own attention notes.
     for note in parsed.get("notes") or []:
         if isinstance(note, str) and note.strip():
@@ -179,7 +200,10 @@ def build_extraction_report(parsed: Dict[str, Any]) -> Dict[str, Any]:
     ) + " " + str(parsed.get("description") or "")
     items.extend(_scan_risk(desc_blob))
 
-    return _summarise(items, confidence=parsed.get("confidence"))
+    report = _summarise(items, confidence=parsed.get("confidence"))
+    # "complete" only when the AI read it and nothing critical is outstanding.
+    report["status"] = "complete" if report["ready"] else "partial"
+    return report
 
 
 def build_presubmission_report(sheet: Dict[str, Any]) -> Dict[str, Any]:
@@ -249,6 +273,14 @@ def build_presubmission_report(sheet: Dict[str, Any]) -> Dict[str, Any]:
             items.append({
                 "field": "cpc", "label": "Effects lines disagree on CPC",
                 "status": "missing", "severity": "critical", "detail": msg[0].upper() + msg[1:] + ".",
+            })
+
+        # Duty rates against the local tariff: pointed out, never changed or blocked.
+        from .sheet_service import tariff_flags
+        for line_no, message in tariff_flags(sheet):
+            items.append({
+                "field": "duty_pct", "label": f"Line {line_no}: check the duty rate",
+                "status": "review", "severity": "warn", "detail": message,
             })
 
         zero_val = [l for l in lines if not _present(l.get("exworks_usd"))]

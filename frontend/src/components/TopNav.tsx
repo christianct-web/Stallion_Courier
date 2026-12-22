@@ -1,5 +1,6 @@
 import { useNavigate, useLocation } from "react-router-dom";
 import { ReactNode } from "react";
+import { SignOut } from "@/components/SignOut";
 
 const NAV_LINKS = [
   { label: "Dashboard", path: "/" },
@@ -99,6 +100,7 @@ export function TopNav({ rightSlot }: { rightSlot?: ReactNode }) {
           {rightSlot}
         </div>
       )}
+      <SignOut />
     </div>
   );
 }

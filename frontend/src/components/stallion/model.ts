@@ -164,3 +164,10 @@ export function relTime(iso?: string): string {
   if (d < 30) return `${d}d ago`;
   return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 }
+
+export function tariffNote(c?: { status: string; tariff_pct: number | null; source: string }): string {
+  if (!c || c.status === "none") return "";
+  if (c.status === "unknown") return "Code not in the tariff";
+  if (c.status === "unconfirmed") return "Tariff rate not confirmed";
+  return c.status === "match" ? `As in ${c.source}` : `${c.source}: ${c.tariff_pct}%`;
+}

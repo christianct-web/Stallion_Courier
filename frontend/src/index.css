@@ -22,6 +22,10 @@
   .stallion-logo-mark {
     display: block;
   }
+
+  .stallion-user {
+    display: none;
+  }
 }
 
 /* ACE Replacement - Trinidad & Tobago Customs Declaration System

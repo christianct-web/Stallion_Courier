@@ -14,6 +14,7 @@
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { TopNav } from "@/components/TopNav";
+import { SignOut } from "@/components/SignOut";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { C } from "@/components/courier/tokens";
 
@@ -193,6 +194,7 @@ export default function CourierShell() {
             Install
           </button>
         )}
+        <SignOut />
       </header>
 
       {/* Page body - pad the bottom so content clears the fixed nav. */}

@@ -7,10 +7,10 @@
  */
 import { Fragment, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2 } from "lucide-react";
-import type { FieldSource, RefData, SheetLine } from "@/services/sheetApi";
+import type { FieldSource, RefData, SheetLine, TariffCheck } from "@/services/sheetApi";
 import { HsClassifyCell } from "@/pages/HsClassifyCell";
 import { useIsMobile } from "@/hooks/use-mobile";
-import { money } from "./model";
+import { money, tariffNote } from "./model";
 import { SelectField, SourceNote, TextField } from "./ui";
 
 /** Where a line came from: the document that produced it, or a person. */
@@ -25,11 +25,18 @@ type Props = {
   refData: RefData;
   locked: boolean;
   /** Rejects when the save fails (already reported to the user). */
-  onPatch: (lineNo: number, patch: Partial<SheetLine>) => Promise<void>;
+  onPatch: (line: SheetLine, patch: Partial<SheetLine>) => Promise<void>;
   onAdd: () => Promise<void>;
-  onDelete: (lineNo: number) => void;
+  onDelete: (line: SheetLine) => void;
   onReload: () => Promise<void> | void;
 };
+
+/** Where the duty rate stands against the tariff. Text, not colour alone. */
+function TariffNote({ check }: { check?: TariffCheck }) {
+  const text = tariffNote(check);
+  if (!text) return null;
+  return <span className={`st-tariff${check?.status === "match" ? "" : " is-check"}`}>{text}</span>;
+}
 
 function InlineNum({ value, onCommit, label, disabled }: {
   value: number | null | undefined; onCommit: (n: number) => void | Promise<unknown>; label: string; disabled?: boolean;
@@ -129,7 +136,7 @@ function RowDrawer({ line, refData, onUpdate }: {
 /** The two codes a person must choose for every line, extracted or not. */
 function LineCodes({ line, refData, locked, onPatch }: {
   line: SheetLine; refData: RefData; locked: boolean;
-  onPatch: (lineNo: number, patch: Partial<SheetLine>) => Promise<void>;
+  onPatch: (line: SheetLine, patch: Partial<SheetLine>) => Promise<void>;
 }) {
   const src = (k: string) => line.field_sources?.[k];
   const flag = (k: "cpc" | "country_of_origin") => (String(line[k] ?? "").trim() ? undefined : "needed" as const);
@@ -138,10 +145,10 @@ function LineCodes({ line, refData, locked, onPatch }: {
       <div className="st-linecodes">
         <SelectField label="CPC" value={line.cpc} options={refData.cpc} placeholder="Choose CPC"
           flag={flag("cpc")} source={src("cpc")}
-          onCommit={v => onPatch(line.line_no, { cpc: v })} />
+          onCommit={v => onPatch(line, { cpc: v })} />
         <SelectField label="Origin" value={line.country_of_origin} options={refData.countries} placeholder="Choose origin"
           flag={flag("country_of_origin")} source={src("country_of_origin")}
-          onCommit={v => onPatch(line.line_no, { country_of_origin: v })} />
+          onCommit={v => onPatch(line, { country_of_origin: v })} />
       </div>
     </fieldset>
   );
@@ -184,22 +191,23 @@ function LineCards({ lines, refData, locked, onPatch, onAdd, onDelete, onReload 
                 <SourceNote source={o.at ? o : { source: "manual", at: "", by: "" }} />
                 <span className="spacer" />
                 {!locked && (
-                  <button type="button" className="st-iconbtn st-iconbtn--danger" onClick={() => onDelete(ln.line_no)}
+                  <button type="button" className="st-iconbtn st-iconbtn--danger" onClick={() => onDelete(ln)}
                     aria-label={`Delete line ${ln.line_no}`} title="Delete line"><Trash2 /></button>
                 )}
               </div>
-              <HsClassifyCell line={ln} onUpdate={p => onPatch(ln.line_no, p)} onReload={onReload} />
+              <HsClassifyCell line={ln} onUpdate={p => onPatch(ln, p)} onReload={onReload} />
               <LineCodes line={ln} refData={refData} locked={locked} onPatch={onPatch} />
               <div className="st-lcard__nums">
                 <label className="st-lcard__num">
                   <span className="st-label">Ex-works USD</span>
                   <InlineNum label={`Ex-works USD, line ${ln.line_no}`} value={ln.exworks_usd} disabled={locked}
-                    onCommit={n => onPatch(ln.line_no, { exworks_usd: n })} />
+                    onCommit={n => onPatch(ln, { exworks_usd: n })} />
                 </label>
                 <label className="st-lcard__num">
                   <span className="st-label">Duty %</span>
                   <InlineNum label={`Duty %, line ${ln.line_no}`} value={ln.duty_pct} disabled={locked}
-                    onCommit={n => onPatch(ln.line_no, { duty_pct: n })} />
+                    onCommit={n => onPatch(ln, { duty_pct: n })} />
+                  <TariffNote check={ln.tariff_check} />
                 </label>
                 <span className="st-lcard__num"><span className="st-label">CIF TT$</span><b>{money(ln.cif_ttd)}</b></span>
                 <span className="st-lcard__num"><span className="st-label">Duty</span><b>{money(ln.duty)}</b></span>
@@ -214,7 +222,7 @@ function LineCards({ lines, refData, locked, onPatch, onAdd, onDelete, onReload 
               {isOpen && (
                 <div className="st-lcard__drawer">
                   <fieldset className="st-fieldset" disabled={locked}>
-                    <RowDrawer line={ln} refData={refData} onUpdate={p => onPatch(ln.line_no, p)} />
+                    <RowDrawer line={ln} refData={refData} onUpdate={p => onPatch(ln, p)} />
                   </fieldset>
                 </div>
               )}
@@ -283,19 +291,20 @@ function LineGrid({ lines, refData, locked, onPatch, onAdd, onDelete, onReload }
                       </span>
                     </td>
                     <td>
-                      <HsClassifyCell line={ln} onUpdate={p => onPatch(ln.line_no, p)} onReload={onReload} />
+                      <HsClassifyCell line={ln} onUpdate={p => onPatch(ln, p)} onReload={onReload} />
                       <LineCodes line={ln} refData={refData} locked={locked} onPatch={onPatch} />
                     </td>
                     <td>
                       <InlineNum label={`Ex-works USD, line ${ln.line_no}`} value={ln.exworks_usd} disabled={locked}
-                        onCommit={n => onPatch(ln.line_no, { exworks_usd: n })} />
+                        onCommit={n => onPatch(ln, { exworks_usd: n })} />
                     </td>
                     <td className="num r">{money(ln.freight_usd)}</td>
                     <td className="num r">{money(ln.cif_usd)}</td>
                     <td className="num r">{money(ln.cif_ttd)}</td>
                     <td>
                       <InlineNum label={`Duty %, line ${ln.line_no}`} value={ln.duty_pct} disabled={locked}
-                        onCommit={n => onPatch(ln.line_no, { duty_pct: n })} />
+                        onCommit={n => onPatch(ln, { duty_pct: n })} />
+                      <TariffNote check={ln.tariff_check} />
                     </td>
                     <td className="num r">{money(ln.duty)}</td>
                     <td className="num r">{money(ln.vat)}</td>
@@ -303,7 +312,7 @@ function LineGrid({ lines, refData, locked, onPatch, onAdd, onDelete, onReload }
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         {money(ln.total_tax)}
                         {!locked && (
-                          <button type="button" className="st-iconbtn st-iconbtn--danger" onClick={() => onDelete(ln.line_no)}
+                          <button type="button" className="st-iconbtn st-iconbtn--danger" onClick={() => onDelete(ln)}
                             aria-label={`Delete line ${ln.line_no}`} title="Delete line"><Trash2 /></button>
                         )}
                       </span>
@@ -313,7 +322,7 @@ function LineGrid({ lines, refData, locked, onPatch, onAdd, onDelete, onReload }
                     <tr>
                       <td colSpan={COLS} className="st-drawer">
                         <fieldset className="st-fieldset" disabled={locked}>
-                          <RowDrawer line={ln} refData={refData} onUpdate={p => onPatch(ln.line_no, p)} />
+                          <RowDrawer line={ln} refData={refData} onUpdate={p => onPatch(ln, p)} />
                         </fieldset>
                       </td>
                     </tr>

@@ -30,6 +30,7 @@ import {
   worksheetUrl, c84WorksheetUrl,
   type ChecklistReport, type Client, type Concession, type RefData, type Sheet, type SheetLine,
 } from "@/services/sheetApi";
+import { requestKey } from "@/lib/utils";
 import { SecureDownloadLink } from "@/components/SecureDownloadLink";
 import {
   DECL_CHOICES, STATIONS, STATUS_LABEL, choiceFor, currentStation, currentUser, isLocked,
@@ -136,12 +137,12 @@ export default function StallionSheet() {
     const merged = { ...(sheet?.concession || {}), ...patch } as Concession;
     return guard(() => updateHeader(sheetId, { concession: merged }), "Could not save");
   }, [guard, sheetId, sheet]);
-  const patchLine = useCallback((n: number, patch: Partial<SheetLine>) =>
-    guard(() => updateLine(sheetId, n, patch), "Could not save line"), [guard, sheetId]);
+  const patchLine = useCallback((line: SheetLine, patch: Partial<SheetLine>) =>
+    guard(() => updateLine(sheetId, line, patch), "Could not save line"), [guard, sheetId]);
   const addRow = useCallback(() => guard(() => addLine(sheetId, {}), "Could not add line"), [guard, sheetId]);
-  const removeRow = useCallback((n: number) => {
-    if (!window.confirm(`Delete line ${n}?`)) return;
-    guard(() => deleteLine(sheetId, n), "Could not delete line").catch(() => {});
+  const removeRow = useCallback((line: SheetLine) => {
+    if (!window.confirm(`Delete line ${line.line_no}?`)) return;
+    guard(() => deleteLine(sheetId, line), "Could not delete line").catch(() => {});
   }, [guard, sheetId]);
   const reload = useCallback(async () => { await track(() => getSheet(sheetId)); }, [track, sheetId]);
 
@@ -159,13 +160,13 @@ export default function StallionSheet() {
 
   const advance = useCallback(async (t: Transition, extra: { notes?: string; receipt_number?: string }) => {
     try {
-      const s = await setStatus(sheetId, t.to, { ...extra, actor: user.username || user.role });
+      const s = await setStatus(sheetId, t.to, extra);
       setSheet(s);
       toast.success(`${s.reference || "Job"} is now ${STATUS_LABEL[normStatus(s.status)].toLowerCase()}`);
     } catch (e) {
       toast.error(`Could not change status: ${errMsg(e, "error")}`);
     }
-  }, [sheetId, user.username, user.role]);
+  }, [sheetId]);
 
   const goToField = useCallback((field: string) => {
     setPendingFocus(HEADER_FIELDS.has(field) ? field : "lines");
@@ -455,19 +456,20 @@ function SetupStep({ sheet, clients, locked, onPatch, onClient, onNext }: {
 }
 
 /* ── 2 · documents ───────────────────────────────────────────────────────── */
-type Upload = { id: number; name: string; state: "queued" | "extracting" | "done" | "failed"; note?: string };
+/** `key` stays with the picked file, so trying it again finds a read that did go through. */
+type Job = { id: number; file: File; key: string };
+type Upload = Job & { state: "queued" | "extracting" | "done" | "partial" | "failed"; note?: string };
 
 function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
   sheet: Sheet; locked: boolean; track: (fn: () => Promise<Sheet>) => Promise<Sheet>;
   onGo: (f: string) => void; onNext: () => void;
 }) {
   const [uploads, setUploads] = useState<Upload[]>([]);
-  const [lastReport, setLastReport] = useState<ChecklistReport | null>(null);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
   const running = useRef(false);
-  const queue = useRef<{ id: number; file: File }[]>([]);
+  const queue = useRef<Job[]>([]);
   const n = (sheet.lines || []).length;
 
   const pump = useCallback(async () => {
@@ -477,15 +479,17 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
       const job = queue.current.shift()!;
       setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "extracting" } : x));
       try {
-        let report: ChecklistReport | null = null;
+        let partial = false as boolean;  // set in the callback
         const s = await track(async () => {
-          const out = await uploadExtract(sheet.id, job.file);
-          report = out.report;
+          const out = await uploadExtract(sheet.id, job.file, job.key);
+          partial = out.report.status === "partial";
           return out.sheet;
         });
         const added = (s.lines || []).length;
-        setLastReport(report);
-        setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "done", note: `${added} line${added === 1 ? "" : "s"} on the job` } : x));
+        setUploads(u => u.map(x => x.id === job.id ? {
+          ...x, state: partial ? "partial" : "done",
+          note: `${partial ? "Read in part, " : ""}${added} line${added === 1 ? "" : "s"} on the job`,
+        } : x));
       } catch (e) {
         setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "failed", note: errMsg(e, "Extraction failed") } : x));
       }
@@ -495,11 +499,18 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
 
   const add = (files: FileList | File[] | null) => {
     if (!files || locked) return;
-    const list = Array.from(files).filter(f => /\.(pdf|png|jpe?g)$/i.test(f.name));
-    if (!list.length) { toast.error("Upload a PDF, PNG or JPG."); return; }
-    const jobs = list.map(file => ({ id: ++seq.current, file }));
+    const list = Array.from(files).filter(f => /\.pdf$/i.test(f.name));
+    if (list.length < files.length) toast.error("Stallion reads PDFs only. Save or scan a photo as a PDF first.");
+    if (!list.length) return;
+    const jobs = list.map(file => ({ id: ++seq.current, file, key: requestKey() }));
     queue.current.push(...jobs);
-    setUploads(u => [...u, ...jobs.map(j => ({ id: j.id, name: j.file.name, state: "queued" as const }))]);
+    setUploads(u => [...u, ...jobs.map(j => ({ ...j, state: "queued" as const }))]);
+    pump();
+  };
+
+  const retry = (job: Job) => {
+    queue.current.push(job);
+    setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "queued" } : x));
     pump();
   };
 
@@ -521,8 +532,8 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
               onDrop={e => { e.preventDefault(); setOver(false); add(e.dataTransfer.files); }}>
               <UploadCloud aria-hidden="true" />
               <strong>Drop documents here</strong>
-              <span>or click to choose · PDF, PNG, JPG · one or several</span>
-              <input ref={input} type="file" multiple accept=".pdf,.png,.jpg,.jpeg" className="sr-only"
+              <span>or click to choose · PDF · one or several</span>
+              <input ref={input} type="file" multiple accept=".pdf" className="sr-only"
                 onChange={e => { add(e.target.files); e.target.value = ""; }} />
             </label>
             {uploads.length > 0 && (
@@ -531,12 +542,16 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
                   <li key={u.id} className={`st-file is-${u.state}`}>
                     {u.state === "extracting" ? <Loader2 className="st-spin" aria-hidden="true" />
                       : u.state === "done" ? <Check aria-hidden="true" style={{ color: "var(--ok)" }} />
+                      : u.state === "partial" ? <AlertTriangle aria-hidden="true" style={{ color: "var(--warn)" }} />
                       : u.state === "failed" ? <X aria-hidden="true" style={{ color: "var(--crit)" }} />
                       : <FileText aria-hidden="true" style={{ color: "var(--ink-3)" }} />}
-                    <span className="st-file__name">{u.name}</span>
+                    <span className="st-file__name">{u.file.name}</span>
                     <span className="st-file__state">
                       {u.state === "queued" ? "Waiting" : u.state === "extracting" ? "Reading…" : u.note}
                     </span>
+                    {u.state === "failed" && (
+                      <button type="button" className="st-btn st-btn--ghost" onClick={() => retry(u)}>Try again</button>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -545,22 +560,24 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
         </section>
       )}
 
-      {lastReport && (
-        <section className="st-panel" aria-labelledby="extract-title">
+      {[...(sheet.documents || [])].reverse().map(({ at, name, report }, i) => report && (
+        <section key={`${at}-${i}`} className="st-panel" aria-label={`What ${name} gave us`}>
           <div className="st-panel__head">
-            <h3 id="extract-title" className="st-panel__title">What the last document gave us</h3>
+            <h3 className="st-panel__title" style={{ overflowWrap: "anywhere" }}>
+              What {name} gave us{report.status === "partial" ? " (read in part)" : ""}
+            </h3>
             <span className="st-counts">
-              {lastReport.confidence !== null && lastReport.confidence !== undefined && (
-                <span className="st-count"><b>{Math.round(lastReport.confidence * 100)}%</b> confidence</span>
+              {report.confidence !== null && report.confidence !== undefined && (
+                <span className="st-count"><b>{Math.round(report.confidence * 100)}%</b> confidence</span>
               )}
-              <Counts critical={lastReport.counts.critical} warn={lastReport.counts.warn} ok={lastReport.counts.ok} />
+              <Counts critical={report.counts.critical} warn={report.counts.warn} ok={report.counts.ok} />
             </span>
           </div>
           <div className="st-panel__body">
-            <Checklist items={lastReport.items} onGo={onGo} />
+            <Checklist items={report.items} onGo={onGo} />
           </div>
         </section>
-      )}
+      ))}
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
         {n === 0 && !busy && (
@@ -580,7 +597,7 @@ function VerifyStep(p: {
   report: ChecklistReport | null; missing: Map<string, "needed" | "check">; onGo: (f: string) => void;
   onPatch: (x: Partial<Sheet>) => Promise<void>; onConcession: (x: Partial<Concession>) => Promise<void>;
   onClient: (id: string) => Promise<void>;
-  onPatchLine: (n: number, x: Partial<SheetLine>) => Promise<void>; onAddLine: () => Promise<void>; onDeleteLine: (n: number) => void;
+  onPatchLine: (line: SheetLine, x: Partial<SheetLine>) => Promise<void>; onAddLine: () => Promise<void>; onDeleteLine: (line: SheetLine) => void;
   onReload: () => Promise<void>; onNext: () => void;
 }) {
   const { sheet: s, refData: r, missing: m, onPatch } = p;

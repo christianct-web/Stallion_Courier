@@ -92,6 +92,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/** The server's own message when it wrote one for the user. */
+async function failure(path: string, res: Response): Promise<Error> {
+  const detail = (await res.json().catch(() => null))?.detail;
+  return new Error(typeof detail === "string" ? detail : `${path} failed (${res.status})`);
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const request = () =>
     fetch(`${BASE_URL}${path}`, {
@@ -124,7 +130,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
       if (!retryRes.ok) throw new Error(`${path} failed (${retryRes.status})`);
       return (await retryRes.json()) as T;
     }
-    throw new Error(`${path} failed (${res.status})`);
+    throw await failure(path, res);
   }
 
   return (await res.json()) as T;

@@ -170,6 +170,10 @@ def decode_token(token: str, *, now: int | None = None) -> AuthUser:
         if not hmac.compare_digest(supplied_signature, expected_signature):
             raise ValueError("bad signature")
         payload = json.loads(_b64_decode(body))
+        # Sessions carry no typ. A download grant travels in URLs, so it must
+        # never open anything but its own path.
+        if payload.get("typ"):
+            raise ValueError("not a session token")
         current_time = int(now if now is not None else time.time())
         if int(payload.get("exp") or 0) <= current_time:
             raise ValueError("expired")

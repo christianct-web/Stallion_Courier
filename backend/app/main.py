@@ -21,6 +21,7 @@ from .middleware_auth import SessionAuthMiddleware, assert_production_security, 
 from .backfill import run_backfill
 from .cleanup import cleanup_generated_files
 from .db import init_db
+from .services.upload_guard import RequestSizeLimit
 from .routes.declarations import router as declarations_router
 from .routes.lookups import router as lookups_router
 from .routes.extract import router as extract_router
@@ -77,6 +78,10 @@ app = FastAPI(
     redoc_url=None if is_production() else "/redoc",
     openapi_url=None if is_production() else "/openapi.json",
 )
+
+# Innermost, so a request is authenticated before its body is read.
+app.add_middleware(RequestSizeLimit)
+
 
 # CORS — production REQUIRES an explicit origin list (enforced above).
 # Credentials are only allowed alongside explicit origins; wildcard+credentials
