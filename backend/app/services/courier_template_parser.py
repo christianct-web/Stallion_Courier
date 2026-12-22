@@ -25,7 +25,7 @@ The TTPOST template ("Express Consignments Worksheet") looks like:
 The parser:
     1. Extracts the manifest header (master waybill, cargo reporter, VAT no.)
     2. Iterates data rows from the first row after the column-headers row
-    3. Stops when description+cost are both empty
+    3. Reads every row to the end of the sheet; rows it can't use are listed, not dropped
     4. Returns a structured dict ready for courier_service.create_manifest + add_line_with_auto_thn
 
 This module does NOT create manifests — it only parses. The route handler
@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from openpyxl import load_workbook
 
 from .extraction_service import parse_amount
+from .upload_guard import decoding
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -145,41 +146,59 @@ def _find_header_row(ws) -> int:
     return 9  # default to row 9 (TTPOST default)
 
 
-def _iter_data_rows(ws, start_row: int, warnings: List[str]):
+MAX_ROWS = 10_000
+_TOTAL_ROW = re.compile(r"(?:grand\s+|sub[\s-]?)?totals?\W*", re.IGNORECASE)
+
+
+def _read_data_rows(ws, start_row: int, warnings: List[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    Yield (row_index, cells) tuples for each data row.
-    Stops when 3 consecutive rows have no description AND no cost.
+    Every row to the end of the sheet, as (lines, rejected). Blank rows between
+    entries don't end the data. A row that holds something but isn't a usable
+    entry is rejected with the reason, never dropped.
     """
-    blank_streak = 0
+    if ws.max_row > start_row + MAX_ROWS:
+        raise ValueError(f"The sheet runs to row {ws.max_row:,}. A manifest can have at most {MAX_ROWS:,} rows. "
+                         "Delete the rows below the last entry and upload it again.")
+    lines: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
     for row in range(start_row, ws.max_row + 1):
-        description = _to_str(ws.cell(row=row, column=5).value)  # E
-        cost = ws.cell(row=row, column=10).value  # J
-        cost_is_empty = cost is None or cost == ""
-
-        if not description and cost_is_empty:
-            blank_streak += 1
-            if blank_streak >= 3:
-                return
+        # B-H, J, K. Column A is a printed line number and I, L onwards are the
+        # template's own rate and tax formulas; those alone don't make an entry.
+        cell = {c: ws.cell(row=row, column=i).value for i, c in enumerate("ABCDEFGHIJK", start=1) if c not in "AI"}
+        text = {c: _to_str(v) for c, v in cell.items()}
+        if not any(t and v != 0 for t, v in zip(text.values(), cell.values())):
             continue
+        described, costed, named = text["E"], text["J"], text["B"] or text["C"] or text["D"]
 
-        blank_streak = 0
-        yield row, {
-            "line_no_raw": ws.cell(row=row, column=1).value,    # A
-            "hawb": _to_str(ws.cell(row=row, column=2).value),  # B
-            "shipper": _to_str(ws.cell(row=row, column=3).value),  # C
-            "importer": _to_str(ws.cell(row=row, column=4).value), # D
-            "description": description,                          # E
-            "packages": _to_int(ws.cell(row=row, column=6).value, default=1),  # F
-            "weight_kg": _amount(ws.cell(row=row, column=7).value, "weight", row, warnings),  # G
-            "thn": _to_str(ws.cell(row=row, column=8).value).replace(".", ""),  # H
-            "cost_usd": _amount(cost, "cost", row, warnings),                          # J
-            "freight_usd": _amount(ws.cell(row=row, column=11).value, "freight", row, warnings),  # K
-        }
+        reason = None
+        if not text["B"] and any(_TOTAL_ROW.fullmatch(_to_str(ws.cell(row=row, column=i).value)) for i in range(1, 6)):
+            reason = "looks like a totals row"
+        elif not described and (not costed or cell["J"] == 0):
+            reason = "has no description and no cost"
+        elif not named and not (described and costed):
+            reason = "has no waybill, shipper or importer, and no " + ("cost" if described else "description")
+        if reason:
+            rejected.append({"row": row, "reason": reason, "text": " / ".join(filter(None, text.values()))[:80]})
+            continue
+        lines.append({
+            "hawb": text["B"],
+            "shipper": text["C"],
+            "importer": text["D"],
+            "description": described,
+            "packages": _to_int(cell["F"], default=1),
+            "weight_kg": _amount(cell["G"], "weight", row, warnings),
+            "thn": text["H"].replace(".", ""),
+            "cost_usd": _amount(cell["J"], "cost", row, warnings),
+            "freight_usd": _amount(cell["K"], "freight", row, warnings),
+            "source_row": row,
+        })
+    return lines, rejected
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
 
+@decoding()
 def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
     """
     Parse a TTPOST express-consignment Excel template into a structured dict.
@@ -196,6 +215,7 @@ def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
                  "freight_usd": 0.0, "source_row": 10},
                 ...
             ],
+            "rejected": [{"row": 14, "reason": "...", "text": "..."}],  # rows that hold data but no entry
             "warnings": ["..."]  # parsing issues that didn't block import
         }
 
@@ -227,20 +247,12 @@ def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
     header_row = _find_header_row(ws)
     data_start = header_row + 1
 
-    lines: List[Dict[str, Any]] = []
-    for row_idx, row_data in _iter_data_rows(ws, data_start, warnings):
-        # Skip lines that are clearly invalid (no description AND no cost)
-        if not row_data["description"] and row_data["cost_usd"] == 0:
-            continue
-        # We don't need line_no_raw — courier_service will renumber.
-        row_data.pop("line_no_raw", None)
-        row_data["source_row"] = row_idx
-        lines.append(row_data)
-
+    lines, rejected = _read_data_rows(ws, data_start, warnings)
     if not lines:
         raise ValueError(
             f"No data rows found starting at row {data_start}. "
             f"Make sure the file is a TTPOST express-consignment worksheet."
+            + "".join(f" Row {r['row']} {r['reason']}." for r in rejected[:5])
         )
 
     return {
@@ -250,6 +262,7 @@ def parse_ttpost_template(file_bytes: bytes) -> Dict[str, Any]:
         "header_row": header_row,
         "data_start_row": data_start,
         "lines": lines,
+        "rejected": rejected,
         "warnings": warnings,
     }
 

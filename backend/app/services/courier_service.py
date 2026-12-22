@@ -303,13 +303,8 @@ def add_line(manifest_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, An
     return created["line"] if updated is not None else None
 
 
-def _is_line(line: Dict[str, Any], line_no: int, line_id: Optional[str]) -> bool:
-    # Numbers shift when a line is deleted; the id says which line was meant.
-    return line.get("id") == line_id if line_id else line.get("line_no") == line_no
-
-
-def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any],
-                line_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+# Lines are changed by id only: numbers shift when a line is deleted.
+def update_line(manifest_id: str, line_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update a line. Recomputes its taxes."""
     allowed = {
         "hawb", "shipper", "importer", "description", "packages", "weight_kg",
@@ -319,7 +314,7 @@ def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any],
     result: Dict[str, Any] = {}
 
     def _mutate(manifest: Dict[str, Any]) -> Dict[str, Any]:
-        line = next((l for l in manifest["lines"] if _is_line(l, line_no, line_id)), None)
+        line = next((l for l in manifest["lines"] if l.get("id") == line_id), None)
         if line is None:
             raise _LineNotFound
         thn_manually_set = False
@@ -359,9 +354,9 @@ def update_line(manifest_id: str, line_no: int, patch: Dict[str, Any],
     return result["line"] if updated is not None else None
 
 
-def delete_line(manifest_id: str, line_no: int, line_id: Optional[str] = None) -> bool:
+def delete_line(manifest_id: str, line_id: str) -> bool:
     def _mutate(manifest: Dict[str, Any]) -> Dict[str, Any]:
-        new_lines = [l for l in manifest["lines"] if not _is_line(l, line_no, line_id)]
+        new_lines = [l for l in manifest["lines"] if l.get("id") != line_id]
         if len(new_lines) == len(manifest["lines"]):
             raise _LineNotFound
         _renumber_lines(new_lines)

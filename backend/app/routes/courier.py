@@ -49,6 +49,7 @@ def manifests_from_template(
     file: UploadFile = File(...),
     arrival_date: str = Form(...),
     exch_rate: float = Form(...),
+    leave_out_rows: str = Form(""),
 ):
     """
     Upload a TTPOST express-consignment Excel and create a manifest from it.
@@ -57,6 +58,10 @@ def manifests_from_template(
     and line items (HAWB, shipper, importer, description, packages, weight, cost).
     Each line is auto-classified with the matcher; suggestions and confidence
     are stored on the line so the UI can color-code and offer alternatives.
+
+    Rows that hold data but can't be imported are refused with a list before
+    anything is saved. Sending exactly those rows back in `leave_out_rows`
+    ("14,16") imports the rest.
 
     Returns the full created manifest including any parser warnings.
     """
@@ -78,6 +83,14 @@ def manifests_from_template(
             ),
         )
 
+    rejected = parsed["rejected"]
+    details = [f"Row {r['row']} {r['reason']}: {r['text']}" for r in rejected]
+    if rejected and leave_out_rows != ",".join(str(r["row"]) for r in rejected):
+        raise HTTPException(status_code=422, detail={
+            "message": f"{len(rejected)} row{'' if len(rejected) == 1 else 's'} can't be imported. Nothing was saved. "
+                       + ". ".join(details[:20]) + ". Correct the file, or import the rest without them.",
+            "rejected_rows": [r["row"] for r in rejected]})
+
     try:
         manifest = courier_service.create_manifest({
             "manifest_no": manifest_no,
@@ -98,11 +111,10 @@ def manifests_from_template(
         "manifest": manifest,
         "summary": {
             "manifest_no": manifest_no,
-            "lines_in_file": len(parsed["lines"]),
+            "lines_in_file": len(parsed["lines"]) + len(rejected),
             "lines_imported": len(manifest["lines"]),
-            # Always empty: a file is imported whole or not at all.
-            "lines_skipped": 0,
-            "skipped_details": [],
+            "lines_skipped": len(rejected),
+            "skipped_details": details,
             "warnings": parsed["warnings"],
         },
     }
@@ -167,16 +179,16 @@ def lines_create(manifest_id: str, req: Dict[str, Any]):
 
 
 @router.patch("/manifests/{manifest_id}/lines/{line_no}")
-def lines_update(manifest_id: str, line_no: int, req: Dict[str, Any], line_id: Optional[str] = None):
-    line = courier_service.update_line(manifest_id, line_no, req, line_id=line_id)
+def lines_update(manifest_id: str, line_no: int, req: Dict[str, Any], line_id: str):
+    line = courier_service.update_line(manifest_id, line_id, req)
     if not line:
         raise HTTPException(status_code=404, detail="Manifest or line not found")
     return line
 
 
 @router.delete("/manifests/{manifest_id}/lines/{line_no}")
-def lines_delete(manifest_id: str, line_no: int, line_id: Optional[str] = None):
-    if not courier_service.delete_line(manifest_id, line_no, line_id=line_id):
+def lines_delete(manifest_id: str, line_no: int, line_id: str):
+    if not courier_service.delete_line(manifest_id, line_id):
         raise HTTPException(status_code=404, detail="Manifest or line not found")
     return {"ok": True}
 
