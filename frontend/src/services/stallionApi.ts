@@ -286,14 +286,15 @@ export async function upsertDeclaration(payload: Record<string, unknown>) {
   });
 }
 
-export async function extractDocuments(files: File[], mode: "batch" | "separate" = "batch") {
+/** Repeating a call with the same key returns the first result. A new upload needs a new key. */
+export async function extractDocuments(files: File[], mode: "batch" | "separate", key: string) {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
   form.append("mode", mode);
 
   const res = await fetch(`${BASE_URL}/extract/documents`, {
     method: "POST",
-    headers: authHeaders(), // no Content-Type: browser sets multipart boundary
+    headers: authHeaders({ "Idempotency-Key": key }), // no Content-Type: browser sets multipart boundary
     body: form,
   });
 
@@ -457,6 +458,19 @@ export async function deleteClient(id: string): Promise<void> {
 
 // ─── Brokerage invoice ─────────────────────────────────────────────────────
 
+/** What the invoice will bill, from the server: the PDF prints the same figures. */
+export interface InvoiceBreakdown {
+  cif_ttd: number;
+  charges: { label: string; amount: number }[];
+  total: number;
+  /** Doubts a person must acknowledge, by sending `check` back, before the invoice is issued. */
+  issues: string[];
+  check: string;
+}
+
+export const getInvoiceBreakdown = (declarationId: string): Promise<InvoiceBreakdown> =>
+  api(`/declarations/${declarationId}/brokerage-invoice/breakdown`);
+
 export async function generateBrokerageInvoice(
   declarationId: string,
   payload: {
@@ -464,6 +478,7 @@ export async function generateBrokerageInvoice(
     invoice_number?: string;
     notes?: string;
     client_id?: string;
+    acknowledged?: string;
   }
 ): Promise<{ ok: boolean; doc_id: string; download_url: string }> {
   return api(`/declarations/${declarationId}/brokerage-invoice`, {

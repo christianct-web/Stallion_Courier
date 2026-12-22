@@ -227,19 +227,27 @@ export interface UploadTemplateResult {
   };
 }
 
+/** Rows that hold data but can't be imported. Nothing was saved. */
+export class RowsRejected extends Error {
+  constructor(message: string, public rows: number[]) { super(message); }
+}
+
 /**
  * Upload a TTPOST express-consignment XLSX template. The system parses it,
- * creates a manifest, and auto-classifies each line.
+ * creates a manifest, and auto-classifies each line. Rows it can't use throw
+ * RowsRejected; pass exactly those rows in `leaveOutRows` to import the rest.
  */
 export async function uploadTemplate(
   file: File,
   arrivalDate: string,
   exchRate: number,
+  leaveOutRows: number[] = [],
 ): Promise<UploadTemplateResult> {
   const form = new FormData();
   form.append("file", file);
   form.append("arrival_date", arrivalDate);
   form.append("exch_rate", String(exchRate));
+  form.append("leave_out_rows", leaveOutRows.join(","));
 
   const res = await authFetch(`${STALLION_BASE_URL}/courier/manifests/from-template`, {
     method: "POST",
@@ -247,6 +255,7 @@ export async function uploadTemplate(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
+    if (err.detail?.rejected_rows) throw new RowsRejected(err.detail.message, err.detail.rejected_rows);
     throw new Error(extractErrorMessage(err, `Upload failed (${res.status})`));
   }
   return res.json();

@@ -6,7 +6,7 @@
  */
 import { useState, useRef } from "react";
 import { toast } from "sonner";
-import { uploadTemplate, UploadTemplateResult } from "@/services/courierApi";
+import { RowsRejected, uploadTemplate, UploadTemplateResult } from "@/services/courierApi";
 import { C } from "./tokens";
 
 type Props = {
@@ -22,7 +22,9 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const submit = async () => {
+  const [rejected, setRejected] = useState<RowsRejected | null>(null);
+
+  const submit = async (leaveOut: number[] = []) => {
     if (!file) {
       toast.error("Pick an Excel file to upload");
       return;
@@ -34,15 +36,16 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
     }
     setBusy(true);
     try {
-      const result = await uploadTemplate(file, arrivalDate, rate);
+      const result = await uploadTemplate(file, arrivalDate, rate, leaveOut);
       const s = result.summary;
       const msg = s.lines_skipped > 0
-        ? `Imported ${s.lines_imported} of ${s.lines_in_file} lines (${s.lines_skipped} skipped)`
+        ? `Imported ${s.lines_imported} of ${s.lines_in_file} lines (${s.lines_skipped} left out)`
         : `Imported ${s.lines_imported} lines from ${s.manifest_no}`;
       toast.success(msg);
       onCreated(result);
     } catch (e: any) {
-      toast.error(e.message || "Upload failed");
+      if (e instanceof RowsRejected) setRejected(e);
+      else toast.error(e.message || "Upload failed");
     } finally {
       setBusy(false);
     }
@@ -55,6 +58,7 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
       return;
     }
     setFile(f);
+    setRejected(null);
   };
 
   return (
@@ -202,6 +206,26 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
           alternatives or set manually.
         </p>
 
+        {rejected && (
+          <div role="alert" style={{
+            fontFamily: "'Fraunces', serif", fontSize: 13, color: C.ink, marginTop: 14, padding: "10px 12px",
+            maxHeight: 200, overflowY: "auto", overflowWrap: "anywhere",
+            background: C.amberLight, border: `1px solid ${C.amber}`, borderRadius: 4,
+          }}>
+            {rejected.message}
+            <button
+              onClick={() => submit(rejected.rows)}
+              disabled={busy}
+              style={{
+                display: "block", marginTop: 10, padding: "6px 12px", fontSize: 13, fontFamily: "inherit",
+                background: C.paper, border: `1px solid ${C.amber}`, borderRadius: 4, color: C.ink, cursor: "pointer",
+              }}
+            >
+              Import without row{rejected.rows.length === 1 ? "" : "s"} {rejected.rows.join(", ")}
+            </button>
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 }}>
           <button
             onClick={onClose}
@@ -216,7 +240,7 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
             Cancel
           </button>
           <button
-            onClick={submit}
+            onClick={() => submit()}
             disabled={busy || !file}
             style={{
               padding: "8px 18px", fontFamily: "'JetBrains Mono', monospace",

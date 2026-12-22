@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { extractDocuments } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
@@ -68,6 +68,9 @@ export default function DocumentUpload() {
   const [dragging, setDragging] = useState(false);
   const [progressStep, setProgressStep] = useState<string | null>(null);
 
+  // One key per choice of files: a retry finds the first result, a new choice is a new upload.
+  const uploadKey = useMemo(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`, [files, mode]);
+
   const onPick = (list: FileList | null) => {
     if (!list) return;
     setFiles(prev => [...prev, ...Array.from(list)]);
@@ -95,7 +98,7 @@ export default function DocumentUpload() {
     }, 1800);
 
     try {
-      const res = await extractDocuments(files, mode);
+      const res = await extractDocuments(files, mode, uploadKey);
       setResults(res.items || []);
     } catch (e: any) {
       setError(e?.message || "Extraction failed — check that files are valid PDFs");
