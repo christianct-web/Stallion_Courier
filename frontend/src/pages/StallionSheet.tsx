@@ -27,7 +27,7 @@ import {
 import {
   addLine, deleteLine, fetchXml, getReference, getSheet, getWarnings, listClients,
   presubmissionCheck, setStatus, updateHeader, updateLine, uploadExtract,
-  worksheetUrl, c84WorksheetUrl,
+  worksheetUrl, c84WorksheetUrl, CurrencyNeeded,
   type ChecklistReport, type Client, type Concession, type RefData, type Sheet, type SheetLine,
 } from "@/services/sheetApi";
 import { SecureDownloadLink } from "@/components/SecureDownloadLink";
@@ -455,19 +455,18 @@ function SetupStep({ sheet, clients, locked, onPatch, onClient, onNext }: {
 }
 
 /* ── 2 · documents ───────────────────────────────────────────────────────── */
-type Upload = { id: number; name: string; state: "queued" | "extracting" | "done" | "partial" | "failed"; note?: string };
+type Upload = { id: number; file: File; state: "queued" | "extracting" | "done" | "partial" | "currency" | "failed"; note?: string };
 
 function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
   sheet: Sheet; locked: boolean; track: (fn: () => Promise<Sheet>) => Promise<Sheet>;
   onGo: (f: string) => void; onNext: () => void;
 }) {
   const [uploads, setUploads] = useState<Upload[]>([]);
-  const [lastReport, setLastReport] = useState<ChecklistReport | null>(null);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const seq = useRef(0);
   const running = useRef(false);
-  const queue = useRef<{ id: number; file: File }[]>([]);
+  const queue = useRef<{ id: number; file: File; currency?: string }[]>([]);
   const n = (sheet.lines || []).length;
 
   const pump = useCallback(async () => {
@@ -479,19 +478,21 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
       try {
         let report: ChecklistReport | null = null;
         await track(async () => {
-          const out = await uploadExtract(sheet.id, job.file);
+          const out = await uploadExtract(sheet.id, job.file, job.currency);
           report = out.report;
           return out.sheet;
         });
-        setLastReport(report);
-        const status = (report as ChecklistReport | null)?.status;
+        const { status, items = [] } = (report ?? {}) as Partial<ChecklistReport>;
+        const kept = items.find(i => i.field === "document");  // an earlier read of this file stands
         setUploads(u => u.map(x => x.id === job.id ? { ...x, ...(
           status === "complete" ? { state: "done", note: "Read" }
             : status === "duplicate" ? { state: "done", note: "Already on this job" }
-            : { state: "partial", note: "Read in part. Check the list below" }
+            : { state: "partial", note: kept ? `${kept.label}. ${kept.detail}` : "Read in part. Check the list below" }
         ) as Pick<Upload, "state" | "note"> } : x));
       } catch (e) {
-        setUploads(u => u.map(x => x.id === job.id ? { ...x, state: "failed", note: errMsg(e, "Extraction failed") } : x));
+        setUploads(u => u.map(x => x.id === job.id ? {
+          ...x, state: e instanceof CurrencyNeeded ? "currency" : "failed", note: errMsg(e, "Extraction failed"),
+        } : x));
       }
     }
     running.current = false;
@@ -503,7 +504,13 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
     if (!list.length) { toast.error("Upload a PDF, PNG or JPG."); return; }
     const jobs = list.map(file => ({ id: ++seq.current, file }));
     queue.current.push(...jobs);
-    setUploads(u => [...u, ...jobs.map(j => ({ id: j.id, name: j.file.name, state: "queued" as const }))]);
+    setUploads(u => [...u, ...jobs.map(j => ({ id: j.id, file: j.file, state: "queued" as const }))]);
+    pump();
+  };
+
+  const addIn = (u: Upload, currency: string) => {
+    queue.current.push({ id: u.id, file: u.file, currency });
+    setUploads(all => all.map(x => x.id === u.id ? { ...x, state: "queued" } : x));
     pump();
   };
 
@@ -535,13 +542,23 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
                   <li key={u.id} className={`st-file is-${u.state}`}>
                     {u.state === "extracting" ? <Loader2 className="st-spin" aria-hidden="true" />
                       : u.state === "done" ? <Check aria-hidden="true" style={{ color: "var(--ok)" }} />
-                      : u.state === "partial" ? <AlertTriangle aria-hidden="true" style={{ color: "var(--warn)" }} />
+                      : u.state === "partial" || u.state === "currency" ? <AlertTriangle aria-hidden="true" style={{ color: "var(--warn)" }} />
                       : u.state === "failed" ? <X aria-hidden="true" style={{ color: "var(--crit)" }} />
                       : <FileText aria-hidden="true" style={{ color: "var(--ink-3)" }} />}
-                    <span className="st-file__name">{u.name}</span>
+                    <span className="st-file__name">{u.file.name}</span>
                     <span className="st-file__state">
                       {u.state === "queued" ? "Waiting" : u.state === "extracting" ? "Reading…" : u.note}
                     </span>
+                    {u.state === "currency" && (
+                      <form className="st-file__ask" onSubmit={e => {
+                        e.preventDefault();
+                        addIn(u, String(new FormData(e.currentTarget).get("currency")));
+                      }}>
+                        <input name="currency" className="st-input" required pattern="[A-Za-z]{3}" maxLength={3}
+                          placeholder="USD" title="Three letters, such as USD" aria-label={`Currency of ${u.file.name}`} />
+                        <button type="submit" className="st-btn st-btn--ghost">Add in this currency</button>
+                      </form>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -550,22 +567,24 @@ function DocumentsStep({ sheet, locked, track, onGo, onNext }: {
         </section>
       )}
 
-      {lastReport && (
-        <section className="st-panel" aria-labelledby="extract-title">
+      {[...(sheet.documents || [])].reverse().map(({ sha256, name, report }) => report && (
+        <section key={sha256} className="st-panel" aria-labelledby={`read-${sha256}`}>
           <div className="st-panel__head">
-            <h3 id="extract-title" className="st-panel__title">What the last document gave us</h3>
+            <h3 id={`read-${sha256}`} className="st-panel__title" style={{ overflowWrap: "anywhere" }}>
+              What {name} gave us{report.status === "partial" ? " (read in part)" : ""}
+            </h3>
             <span className="st-counts">
-              {lastReport.confidence !== null && lastReport.confidence !== undefined && (
-                <span className="st-count"><b>{Math.round(lastReport.confidence * 100)}%</b> confidence</span>
+              {report.confidence !== null && report.confidence !== undefined && (
+                <span className="st-count"><b>{Math.round(report.confidence * 100)}%</b> confidence</span>
               )}
-              <Counts critical={lastReport.counts.critical} warn={lastReport.counts.warn} ok={lastReport.counts.ok} />
+              <Counts critical={report.counts.critical} warn={report.counts.warn} ok={report.counts.ok} />
             </span>
           </div>
           <div className="st-panel__body">
-            <Checklist items={lastReport.items} onGo={onGo} />
+            <Checklist items={report.items} onGo={onGo} />
           </div>
         </section>
-      )}
+      ))}
 
       <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
         {n === 0 && !busy && (

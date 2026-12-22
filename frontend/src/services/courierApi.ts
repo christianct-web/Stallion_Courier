@@ -229,7 +229,16 @@ export interface UploadTemplateResult {
 
 /** Rows that hold data but can't be imported. Nothing was saved. */
 export class RowsRejected extends Error {
-  constructor(message: string, public rows: number[]) { super(message); }
+  rows: { row: number; reason: string; text: string }[];
+  /** How many other rows could be imported without these. */
+  importable: number;
+  warnings: string[];
+  constructor(detail: { message: string; rejected: RowsRejected["rows"]; importable: number; warnings: string[] }) {
+    super(detail.message);
+    this.rows = detail.rejected;
+    this.importable = detail.importable;
+    this.warnings = detail.warnings;
+  }
 }
 
 /**
@@ -255,7 +264,7 @@ export async function uploadTemplate(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    if (err.detail?.rejected_rows) throw new RowsRejected(err.detail.message, err.detail.rejected_rows);
+    if (err.detail?.rejected) throw new RowsRejected(err.detail);
     throw new Error(extractErrorMessage(err, `Upload failed (${res.status})`));
   }
   return res.json();

@@ -426,7 +426,11 @@
 .st-file__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-file__state { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
 .st-file.is-done .st-file__state { color: var(--ok); }
-.st-file.is-partial .st-file__state { color: var(--warn); }
+.st-file.is-partial .st-file__state, .st-file.is-currency .st-file__state { color: var(--warn); }
+.st-file.is-partial, .st-file.is-currency, .st-file.is-failed { flex-wrap: wrap; }
+.st-file.is-partial .st-file__state, .st-file.is-currency .st-file__state, .st-file.is-failed .st-file__state { flex-basis: 100%; }
+.st-file__ask { display: flex; gap: 8px; align-items: center; }
+.st-file__ask .st-input { width: 84px; text-transform: uppercase; }
 .st-file.is-failed .st-file__state { color: var(--crit); }
 .st-spin { animation: st-spin 0.9s linear infinite; }
 @keyframes st-spin { to { transform: rotate(360deg); } }

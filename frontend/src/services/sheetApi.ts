@@ -109,6 +109,8 @@ export interface Sheet {
   total_packages: number; gross_weight: number;
   cif_factor?: number; lines: SheetLine[]; totals: SheetTotals;
   field_sources?: Record<string, FieldSource>;
+  /** Each file read into the job, with the outcome of that read. */
+  documents?: { sha256: string; name: string; at: string; report?: ChecklistReport }[];
   broker_notes: string; created_at: string; updated_at: string;
 }
 
@@ -222,17 +224,24 @@ export interface ChecklistReport {
   ready: boolean;
   confidence?: number | null;
   /** Extraction only. Anything but "complete" must not look like a clean read. */
-  status?: "complete" | "partial" | "duplicate";
+  status?: "complete" | "partial" | "unknown" | "duplicate";
 }
+
+/** The document has amounts but no currency: nothing was added until a person names it. */
+export class CurrencyNeeded extends Error {}
 
 // Inline extraction: upload a doc, server extracts + auto-populates lines,
 // and returns the updated sheet PLUS a checklist report of what was / wasn't
 // extracted and any permit/risk flags.
 export const uploadExtract = async (
-  id: string, file: File,
+  id: string, file: File, currency = "",
 ): Promise<{ sheet: Sheet; report: ChecklistReport }> => {
-  const fd = new FormData(); fd.append("file", file);
+  const fd = new FormData(); fd.append("file", file); fd.append("currency", currency);
   const r = await fetchWith404Fallback(`/${id}/extract`, { method: "POST", body: fd });
+  if (r.status === 409) {
+    const detail = (await r.clone().json().catch(() => null))?.detail;
+    if (detail?.needs_currency) throw new CurrencyNeeded(detail.message);
+  }
   return j(r);
 };
 

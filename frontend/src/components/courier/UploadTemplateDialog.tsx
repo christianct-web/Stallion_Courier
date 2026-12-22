@@ -23,6 +23,9 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [rejected, setRejected] = useState<RowsRejected | null>(null);
+  // Imported, but with something to read before moving on.
+  const [imported, setImported] = useState<UploadTemplateResult | null>(null);
+  const close = () => (imported ? onCreated(imported) : onClose());
 
   const submit = async (leaveOut: number[] = []) => {
     if (!file) {
@@ -42,7 +45,9 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
         ? `Imported ${s.lines_imported} of ${s.lines_in_file} lines (${s.lines_skipped} left out)`
         : `Imported ${s.lines_imported} lines from ${s.manifest_no}`;
       toast.success(msg);
-      onCreated(result);
+      setRejected(null);
+      if (s.warnings.length > 0) setImported(result);
+      else onCreated(result);
     } catch (e: any) {
       if (e instanceof RowsRejected) setRejected(e);
       else toast.error(e.message || "Upload failed");
@@ -67,12 +72,13 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
         position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)",
         display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100,
       }}
-      onClick={onClose}
+      onClick={close}
     >
       <div
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: 520, background: C.paper, borderRadius: 6,
+          width: 520, maxWidth: "calc(100vw - 24px)", maxHeight: "calc(100vh - 24px)", overflowY: "auto",
+          boxSizing: "border-box", background: C.paper, borderRadius: 6,
           border: `1px solid ${C.paperBorder}`, padding: 24,
           boxShadow: "0 24px 64px rgba(0,0,0,0.4)",
         }}
@@ -209,25 +215,42 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
         {rejected && (
           <div role="alert" style={{
             fontFamily: "'Fraunces', serif", fontSize: 13, color: C.ink, marginTop: 14, padding: "10px 12px",
-            maxHeight: 200, overflowY: "auto", overflowWrap: "anywhere",
+            maxHeight: 260, overflowY: "auto", overflowWrap: "anywhere",
             background: C.amberLight, border: `1px solid ${C.amber}`, borderRadius: 4,
           }}>
             {rejected.message}
-            <button
-              onClick={() => submit(rejected.rows)}
+            <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+              {rejected.rows.map(r => <li key={r.row}>Row {r.row} {r.reason}: {r.text}</li>)}
+              {rejected.warnings.map(w => <li key={w}>{w}</li>)}
+            </ul>
+            {rejected.importable > 0 && <button
+              onClick={() => submit(rejected.rows.map(r => r.row))}
               disabled={busy}
               style={{
                 display: "block", marginTop: 10, padding: "6px 12px", fontSize: 13, fontFamily: "inherit",
                 background: C.paper, border: `1px solid ${C.amber}`, borderRadius: 4, color: C.ink, cursor: "pointer",
               }}
             >
-              Import without row{rejected.rows.length === 1 ? "" : "s"} {rejected.rows.join(", ")}
-            </button>
+              Import {rejected.importable} line{rejected.importable === 1 ? "" : "s"} without {rejected.rows.length === 1 ? "this row" : `these ${rejected.rows.length} rows`}
+            </button>}
+          </div>
+        )}
+
+        {imported && (
+          <div role="alert" style={{
+            fontFamily: "'Fraunces', serif", fontSize: 13, color: C.ink, marginTop: 14, padding: "10px 12px",
+            maxHeight: 260, overflowY: "auto", overflowWrap: "anywhere",
+            background: C.amberLight, border: `1px solid ${C.amber}`, borderRadius: 4,
+          }}>
+            The manifest was imported. Check these before you use it:
+            <ul style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+              {imported.summary.warnings.map(w => <li key={w}>{w}</li>)}
+            </ul>
           </div>
         )}
 
         <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 20 }}>
-          <button
+          {!imported && <button
             onClick={onClose}
             disabled={busy}
             style={{
@@ -238,9 +261,9 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
             }}
           >
             Cancel
-          </button>
+          </button>}
           <button
-            onClick={() => submit()}
+            onClick={() => (imported ? close() : submit())}
             disabled={busy || !file}
             style={{
               padding: "8px 18px", fontFamily: "'JetBrains Mono', monospace",
@@ -250,7 +273,7 @@ export function UploadTemplateDialog({ onCreated, onClose }: Props) {
               opacity: busy || !file ? 0.6 : 1, fontWeight: 600,
             }}
           >
-            {busy ? "Uploading..." : "Upload & Classify"}
+            {imported ? "Open manifest" : busy ? "Uploading..." : "Upload & Classify"}
           </button>
         </div>
       </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   listDeclarations,
@@ -388,15 +388,24 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
   const inkM     = C.inkMid;
 
   const [bill, setBill]                 = useState<InvoiceBreakdown | null>(null);
-  const [billError, setBillError]       = useState(false);
+  const [billError, setBillError]       = useState("");
   const [acknowledged, setAcknowledged] = useState("");
+  const [reload, setReload]             = useState(0);
+  const brokerageFeeNum = parseFloat(brokerageFee) || 0;
 
-  const loadBill = useCallback(() => {
+  // Any change to the record, client or fee drops the figures and the tick with them.
+  useEffect(() => {
+    let current = true;
     setBill(null);
-    setBillError(false);
-    return getInvoiceBreakdown(decl.id).then(setBill).catch(() => setBillError(true));
-  }, [decl.id]);
-  useEffect(() => { loadBill(); }, [loadBill, decl.worksheet]);
+    setBillError("");
+    setAcknowledged("");
+    const t = window.setTimeout(() => {
+      getInvoiceBreakdown(decl.id, brokerageFeeNum, selectedClientId)
+        .then(b => { if (current) setBill(b); })
+        .catch(e => { if (current) setBillError(e?.said || "The figures could not be loaded."); });
+    }, 300);
+    return () => { current = false; window.clearTimeout(t); };
+  }, [decl.id, decl.worksheet, decl.items, decl.header, brokerageFeeNum, selectedClientId, reload]);
 
   useEffect(() => {
     listClients().then(setClients).catch(() => {});
@@ -419,7 +428,7 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
     setGenerating(true);
     try {
       const res = await generateBrokerageInvoice(decl.id, {
-        brokerage_fee_ttd: parseFloat(brokerageFee) || 0,
+        brokerage_fee_ttd: brokerageFeeNum,
         notes: invNotes,
         client_id: selectedClientId || undefined,
         acknowledged: acknowledged || undefined,
@@ -428,16 +437,14 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
       setPastInvoices(p => [...p, { docId: res.doc_id, generatedAt: new Date().toISOString(), brokerageFee: parseFloat(brokerageFee) || 0 }]);
     } catch (e: any) {
       // Refused because the saved figures changed after they were shown here.
-      const changed = String(e.message).includes("(409)");
-      if (changed) loadBill();
-      alert(changed ? "The figures have changed. Check them again before issuing the invoice." : e.message || "Generation failed");
+      if (e.status === 409) setReload(n => n + 1);
+      alert(e.status === 409 ? "The figures have changed. Check them again before issuing the invoice." : e.said || e.message || "Generation failed");
     } finally {
       setGenerating(false);
     }
   }
 
   const selectedClient = clients.find(c => c.id === selectedClientId);
-  const brokerageFeeNum = parseFloat(brokerageFee) || 0;
   const ttd = (n: number) => `TT$ ${n.toLocaleString("en-TT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const blocked = generating || !bill || (bill.issues.length > 0 && acknowledged !== bill.check);
 
@@ -514,6 +521,9 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
       {/* Summary */}
       <div style={{ background: paperAlt, border: `1px solid ${paperB}`, borderRadius: 6, padding: "14px 16px" }}>
         <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 9, letterSpacing: "0.1em", color: inkL, marginBottom: 10 }}>INVOICE SUMMARY</div>
+        {bill?.valuation.map(v => (
+          <div key={v.label} style={rowStyle}><span style={labelStyle}>{v.label}</span><span style={valStyle}>{bill.currency} {v.amount.toLocaleString("en-TT", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>
+        ))}
         <div style={rowStyle}><span style={labelStyle}>CIF Value (TTD)</span><span style={valStyle}>{bill ? ttd(bill.cif_ttd) : "—"}</span></div>
         {bill?.charges.map(c => (
           <div key={c.label} style={rowStyle}><span style={labelStyle}>{c.label}</span><span style={valStyle}>{ttd(c.amount)}</span></div>
@@ -526,15 +536,15 @@ function InvoiceTab({ decl }: { decl: ReviewDecl }) {
         <div style={{ marginTop: 10, padding: "10px 12px", background: green, borderRadius: 4, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span style={{ fontFamily: "'Fraunces', serif", fontWeight: 700, fontSize: 14, color: "#fff" }}>Total Amount Due</span>
           <span style={{ fontFamily: "'JetBrains Mono', monospace", fontWeight: 700, fontSize: 15, color: "#fff" }}>
-            {bill ? ttd(bill.total + brokerageFeeNum) : "—"}
+            {bill ? ttd(bill.amount_due) : "—"}
           </span>
         </div>
       </div>
 
       {billError && (
         <div role="alert" style={{ ...labelStyle, color: C.critBorder }}>
-          The government charges could not be loaded.{" "}
-          <button onClick={loadBill} style={{ background: "none", border: "none", padding: 0, color: green, textDecoration: "underline", cursor: "pointer", font: "inherit" }}>Try again</button>
+          {billError}{" "}
+          <button onClick={() => setReload(n => n + 1)} style={{ background: "none", border: "none", padding: 0, color: green, textDecoration: "underline", cursor: "pointer", font: "inherit" }}>Try again</button>
         </div>
       )}
       {bill && bill.issues.length > 0 && (
