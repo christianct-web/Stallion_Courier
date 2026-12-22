@@ -1,9 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { extractDocuments, type ReadOutcome } from "@/services/stallionApi";
-import { requestKey } from "@/lib/utils";
+import { extractDocuments } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
-import { ReadProblems } from "@/components/ReadProblems";
 import { HelpBox, HelpTip, HelpHeading } from "@/components/HelpBox";
 
 // Design tokens (matching paper/void system from other pages)
@@ -41,7 +39,6 @@ type ExtractedItem = {
   confidence: number;
   notes: string[];
   status: string;
-  extraction?: ReadOutcome | null;
   certificates: Certificate[];
   permitFlags: PermitFlag[];
   containerNumber: string;
@@ -71,9 +68,6 @@ export default function DocumentUpload() {
   const [dragging, setDragging] = useState(false);
   const [progressStep, setProgressStep] = useState<string | null>(null);
 
-  // One key per choice of files: a retry finds the first result, a new choice is a new upload.
-  const uploadKey = useMemo(requestKey, [files, mode]);
-
   const onPick = (list: FileList | null) => {
     if (!list) return;
     setFiles(prev => [...prev, ...Array.from(list)]);
@@ -101,7 +95,7 @@ export default function DocumentUpload() {
     }, 1800);
 
     try {
-      const res = await extractDocuments(files, mode, uploadKey);
+      const res = await extractDocuments(files, mode);
       setResults(res.items || []);
     } catch (e: any) {
       setError(e?.message || "Extraction failed — check that files are valid PDFs");
@@ -202,7 +196,7 @@ export default function DocumentUpload() {
               ))}
             </div>
 
-            <HelpTip>After extraction, click "Send to Review →" to pass the declaration to the broker queue. If a document could only be read in part, it is saved as a draft: open it, fill the gaps, then send it for review. The broker will verify fields, set the duty rate, and approve before generating the C82 XML.</HelpTip>
+            <HelpTip>After extraction, click "Send to Review →" to pass the declaration to the broker queue. The broker will verify fields, set the duty rate, and approve before generating the C82 XML.</HelpTip>
           </HelpBox>
 
           {/* Mode toggle */}
@@ -254,7 +248,7 @@ export default function DocumentUpload() {
               id="file-input"
               type="file"
               multiple
-              accept=".pdf,.csv"
+              accept=".pdf,.xlsx,.csv"
               style={{ display: "none" }}
               onChange={e => onPick(e.target.files)}
             />
@@ -265,7 +259,7 @@ export default function DocumentUpload() {
               Drop invoices, AWBs, packing lists, certificates here
             </div>
             <div style={{ fontFamily: "'Fraunces', serif", fontStyle: "italic", fontSize: 12, color: C.inkLight }}>
-              or click to browse · PDF or CSV accepted
+              or click to browse · PDF, XLSX, CSV accepted
             </div>
           </div>
 
@@ -420,10 +414,6 @@ export default function DocumentUpload() {
                         </div>
                       )}
 
-                      {r.extraction && r.extraction.status !== "complete" && (
-                        <ReadProblems outcome={r.extraction} />
-                      )}
-
                       {!!r.notes?.length && (
                         <div style={{ padding: "7px 10px", background: C.warn, border: `1px solid ${C.warnBorder}44`, borderRadius: 3, marginBottom: 10, fontFamily: "'Fraunces', serif", fontStyle: "italic", fontSize: 12, color: "#7A5000" }}>
                           ⚠ {r.notes.join(" · ")}
@@ -442,7 +432,7 @@ export default function DocumentUpload() {
                         onMouseEnter={e => { e.currentTarget.style.background = C.ink; e.currentTarget.style.color = C.paper; }}
                         onMouseLeave={e => { e.currentTarget.style.background = "transparent"; e.currentTarget.style.color = C.ink; }}
                       >
-                        {r.status === "draft" ? "Open the draft →" : "Send to Review →"}
+                        Send to Review →
                       </button>
                     </div>
                   </div>

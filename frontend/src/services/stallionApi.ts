@@ -92,12 +92,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-/** How well a declaration's documents were read, and what to check if only in part. */
-export interface ReadOutcome {
-  status: "complete" | "partial";
-  problems: { label: string; detail: string }[];
-}
-
 /** The server's own message when it wrote one for the user. */
 async function failure(path: string, res: Response): Promise<Error> {
   const detail = (await res.json().catch(() => null))?.detail;
@@ -298,19 +292,18 @@ export async function upsertDeclaration(payload: Record<string, unknown>) {
   });
 }
 
-/** Repeating a call with the same key returns the first result. A new upload needs a new key. */
-export async function extractDocuments(files: File[], mode: "batch" | "separate", key: string) {
+export async function extractDocuments(files: File[], mode: "batch" | "separate" = "batch") {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
   form.append("mode", mode);
 
   const res = await fetch(`${BASE_URL}/extract/documents`, {
     method: "POST",
-    headers: authHeaders({ "Idempotency-Key": key }), // no Content-Type: browser sets multipart boundary
+    headers: authHeaders(), // no Content-Type: browser sets multipart boundary
     body: form,
   });
 
-  if (!res.ok) throw await failure("/extract/documents", res);
+  if (!res.ok) throw new Error(`/extract/documents failed (${res.status})`);
   return (await res.json()) as {
     status: string;
     mode: string;
@@ -324,7 +317,6 @@ export async function extractDocuments(files: File[], mode: "batch" | "separate"
       confidence: number;
       notes: string[];
       status: string;
-      extraction?: ReadOutcome | null;
       certificates: Array<{ type: string; number: string; issueDate: string | null; issuer: string; country: string }>;
       permitFlags: Array<{ invoiceName: string; ttbizlinkName: string; category: string; sequence: number; permitType: string }>;
       containerNumber: string;

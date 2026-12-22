@@ -12,10 +12,8 @@ import {
   STALLION_BASE_URL,
   openAuthenticatedDownload,
   type Client,
-  type ReadOutcome,
 } from "@/services/stallionApi";
 import { TopNav } from "@/components/TopNav";
-import { ReadProblems } from "@/components/ReadProblems";
 import { HelpBox, HelpTip, HelpHeading } from "@/components/HelpBox";
 import { HsLookup } from "@/components/HsLookup";
 import { StatusPill } from "@/components/StatusPill";
@@ -67,7 +65,8 @@ interface ReviewDecl {
   containers?:     any[];
   export_events?:  any[];
   last_export?:    any;
-  extraction?:     ReadOutcome | null;
+  /** How well the documents were read, and what to check if only in part. */
+  extraction?:     { status: "complete" | "partial"; problems: { label: string; detail: string }[] } | null;
 }
 
 function normaliseDecl(raw: any): ReviewDecl {
@@ -791,7 +790,12 @@ function ReviewPanel({
       <div style={{ flex: 1, overflow: "auto", padding: "18px 22px" }}>
 
         {decl.extraction && decl.extraction.status !== "complete" && (
-          <ReadProblems outcome={decl.extraction} />
+          <div style={{ padding: "10px 14px", marginBottom: 14, background: C.warn, border: `1px solid ${C.warnBorder}`, borderRadius: 3, fontFamily: "'Fraunces', serif", fontSize: 13, color: C.inkMid, lineHeight: 1.45 }}>
+            <strong>Read in part. Check these against the documents:</strong>
+            <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+              {decl.extraction.problems.map(p => <li key={p.label}>{p.label}{p.detail ? `: ${p.detail}` : ""}</li>)}
+            </ul>
+          </div>
         )}
 
         {/* Receipt + export history always visible at top of FIELDS */}
